@@ -1,0 +1,98 @@
+# Builds the launcher. A tag such as v0.2.0 also prepares a release with it, as a draft
+# to check and publish by hand. Started by hand, it only keeps the files for a while in
+# the page of the run.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MAKEROM: makerom-v0.19.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:20260610
+    defaults:
+      run:
+        shell: bash
+        working-directory: conchiglia-3ds
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: conchiglia-3ds
+      # It has the library that both share, which is expected beside this project.
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/conchiglia
+          path: conchiglia
+      - name: Install what the build needs
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential clang curl git libclang-dev perl python3 unzip
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # The ready-made one needs a newer system than that of the container.
+      - name: Build makerom
+        run: |
+          git clone --depth 1 --branch "$MAKEROM" \
+            https://github.com/3DSGuy/Project_CTR.git /tmp/project-ctr
+          make -C /tmp/project-ctr/makerom deps
+          make -C /tmp/project-ctr/makerom program
+          install -D /tmp/project-ctr/makerom/bin/makerom build/tools/makerom
+      - run: rustup toolchain install
+      - name: Check that the tag is the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo pkgid | sed 's/.*[#@]//')
+          [ "v$version" = "$GITHUB_REF_NAME" ] || {
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has $version"
+            exit 1
+          }
+      - run: cargo test --locked
+      - run: ./build.sh --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: conchiglia-3ds
+          path: |
+            conchiglia-3ds/build/conchiglia-3ds.cia
+            conchiglia-3ds/build/conchiglia-3ds.3dsx
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: conchiglia-3ds
+          path: dist
+      - name: Prepare the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTES: |
+            - `conchiglia-3ds.cia` installs the launcher in the HOME menu.
+            - `conchiglia-3ds.3dsx` opens from the Homebrew Launcher, without installing it.
+
+            Both contain a modified copy of nds-bootstrap, under the GPL 3.0.
+            [THIRD-PARTY.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/THIRD-PARTY.md)
+            tells where its source is and what is changed.
+        run: |
+          cd dist
+          # Without makerom, the build makes only one of them.
+          test -f conchiglia-3ds.cia
+          test -f conchiglia-3ds.3dsx
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Conchiglia 3DS ${GITHUB_REF_NAME#v}" \
+            --notes "$NOTES" --generate-notes -- *

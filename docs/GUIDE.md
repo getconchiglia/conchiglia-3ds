@@ -1,0 +1,111 @@
+# User guide
+
+- [Games](#games)
+- [Settings of a game](#settings-of-a-game)
+- [Saves](#saves)
+- [Covers](#covers)
+- [Cheats](#cheats)
+- [Wide screen](#wide-screen)
+- [Save sync](#save-sync)
+- [What is written on the console](#what-is-written-on-the-console)
+- [Removing the launcher](#removing-the-launcher)
+
+## Games
+
+The launcher looks for `.nds` files in the folder you choose, and in every folder inside it.
+Touching a game selects it, and A starts it.
+
+A 3DS only runs DS programs that are installed. So, before starting the first game, the
+launcher asks for permission to install nds-bootstrap in the memory of the console. It does
+not appear in the HOME menu. A second program, for homebrew, is installed the first time
+you start a program that is not a commercial game. Those are hidden unless you turn them on
+in the settings.
+
+When you leave a game, the console goes to the HOME menu and not back to the launcher.
+
+To delete a game, press SELECT and hold X. Its save stays on the card.
+
+"Read all games again", in the settings, helps if files changed and the launcher did not
+notice.
+
+## Settings of a game
+
+Press B on a game. Everything is automatic unless changed. If a game does not start, or
+stops while playing, try turning off "Card reads by DMA", "Asynchronous reads" and "DSi
+mode", one at a time.
+
+"Faster processor" can make some games smoother, but others do not work with it. The games
+known not to work with it, or with DMA, ignore those settings.
+
+## Saves
+
+Saves are next to their game, or in a folder called `saves` beside it. New ones are created
+there, with the size the game needs, or 512 KB if it is not known. A save that is too small
+is made larger, and the original stays beside it as `.sav.bak`.
+
+A game can have up to ten saves, chosen in its settings. The others are named `.sav1`,
+`.sav2` and so on.
+
+## Covers
+
+Covers are PNG files in `3ds/conchiglia/covers` on the SD card, named after the code of the
+game, such as `ABCE.png`. Without a cover, the launcher shows the icon of the game.
+
+## Cheats
+
+The launcher reads a cheat database in the `usrcheat.dat` format. Copy it to
+`3ds/conchiglia/usrcheat.dat`, then choose the cheats in the settings of a game. Only cheats
+for that exact version of the game are shown.
+
+## Wide screen
+
+Some games can fill the whole upper screen. It takes three things, which are not included:
+
+- [Luma3DS](https://github.com/LumaTeam/Luma3DS) as the custom firmware, with its option to
+  load external FIRMs and modules turned on;
+- a module `Widescreen.cxi`, made for your console with TWPatch;
+- a patch for the game, as a single file or in a `widescreen.pck`.
+
+The last two go in `3ds/conchiglia/widescreen`. Then turn on the wide screen in the settings
+of the game.
+
+After such a game, everything that runs in DS mode is stretched, cartridges included, until
+you open the launcher again. It then puts the original module back.
+
+## Save sync
+
+Saves can be shared with other consoles and with
+[Conchiglia](https://github.com/getconchiglia/conchiglia) on a computer, through a
+[Conchiglia Cloud](https://github.com/getconchiglia/conchiglia-cloud) server of your own.
+
+1. On the web page of the server, add a console.
+2. On the console, press X, open "Shared saves", and choose "Scan the QR code".
+3. Point the outer camera at the page.
+
+The server, the user and the token can also be typed.
+
+Saves are compared when the launcher opens and before a game starts. The console does not
+come back here after a game, so **open the launcher after playing** to send the new save.
+
+The most recent save wins. If it replaces one with progress of its own, that one stays
+beside it as `.sav.bak`. Without a connection, press A twice to play anyway. The saves of DSi
+games from the online shop are not shared.
+
+## What is written on the console
+
+| Place | Content |
+| --- | --- |
+| `3ds/conchiglia` on the SD card | Settings, statistics, covers, cheats, and what was read from the games |
+| `_nds` on the SD card | Settings of nds-bootstrap |
+| `luma/sysmodules/TwlBg.cxi` on the SD card | The wide screen module, only while it is in use |
+| Memory of the console | nds-bootstrap, as one or two system titles |
+
+## Removing the launcher
+
+1. If you have used the wide screen, open the launcher once, so that it puts the original
+   module back.
+2. Delete the launcher from the system settings, or its `.3dsx` from the SD card.
+3. With a title manager such as FBI, delete the titles `000480054B425345` and
+   `000480054B424845`, if present. **Do not touch the others that begin with `00048005`**:
+   they belong to the system.
+4. Delete the folder `3ds/conchiglia` from the SD card. Saves are beside the games, and stay.

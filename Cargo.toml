@@ -1,0 +1,33 @@
+[package]
+name = "conchiglia-3ds"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Launches Nintendo DS games on a Nintendo 3DS"
+
+[lib]
+name = "conchiglia_3ds"
+
+[dependencies]
+png = "0.18.1"
+quircs = "0.10.3"
+conchiglia-core = { path = "../conchiglia/crates/conchiglia-core" }
+serde = { version = "1.0.230", features = ["derive"] }
+
+[target.'cfg(target_os = "horizon")'.dependencies]
+# Without `rev`: its own dependencies refer to it like this, and Cargo would see
+# two different packages. Cargo.lock pins the version.
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs.git", default-features = false, features = ["big-stack"] }
+
+[build-dependencies]
+conchiglia-core = { path = "../conchiglia/crates/conchiglia-core" }
+
+[dev-dependencies]
+qrcodegen = "1.8.0"
+serde_json = "1.0.157"
+sha1 = "0.10"
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

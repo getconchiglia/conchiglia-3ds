@@ -1,0 +1,35 @@
+#!/bin/sh
+# Builds build/conchiglia-3ds.3dsx. Needs devkitPro with the 3ds-dev group.
+set -eu
+cd "$(dirname "$0")"
+export DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
+export DEVKITARM="${DEVKITARM:-$DEVKITPRO/devkitARM}"
+tools="$DEVKITPRO/tools/bin"
+export PATH="$DEVKITARM/bin:$tools:$PWD/build/tools:$PATH"
+target=armv6k-nintendo-3ds
+
+cargo build --release --target "$target" -Z build-std=std,panic_abort "$@"
+
+mkdir -p build
+# nds-bootstrap, which runs the games.
+set --
+if command -v makerom >/dev/null; then
+    assets/bootstrap.sh
+    # What some games need. Apart from the program, since it is under the GPL.
+    cp assets/gpl/compat.txt assets/gpl/COPYING build/romfs/
+    set -- --romfs=build/romfs
+fi
+
+smdhtool --create "Conchiglia" "Launcher per giochi Nintendo DS" "Conchiglia" \
+    assets/icon.png build/conchiglia-3ds.smdh
+3dsxtool "target/$target/release/conchiglia-3ds.elf" build/conchiglia-3ds.3dsx --smdh=build/conchiglia-3ds.smdh "$@"
+ls -l build/conchiglia-3ds.3dsx
+
+# The installable version, which appears in the HOME menu.
+if command -v makerom >/dev/null; then
+    set -- -icon build/conchiglia-3ds.smdh
+    [ -f assets/banner.bnr ] && set -- "$@" -banner assets/banner.bnr
+    makerom -f cia -target t -exefslogo -o build/conchiglia-3ds.cia \
+        -elf "target/$target/release/conchiglia-3ds.elf" -rsf assets/conchiglia-3ds.rsf "$@"
+    ls -l build/conchiglia-3ds.cia
+fi
