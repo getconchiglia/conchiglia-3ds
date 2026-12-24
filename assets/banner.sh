@@ -17,6 +17,6 @@ if [ ! -d "$work/venv" ]; then
 fi
 
 cargo run -q --example banner model "$work"
-PYTHONPATH="$work/pycgfx" "$work/venv/bin/python" "$work/pycgfx/main.py" \
+PYTHONPATH="$work/pycgfx" "$work/venv/bin/python" assets/banner.py \
     "$work/shell.gltf" "$work/shell.cgfx"
 cargo run -q --example banner pack "$work/shell.cgfx" assets/banner.bnr
