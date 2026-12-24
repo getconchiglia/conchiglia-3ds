@@ -27,7 +27,7 @@ AccessControlInfo:
   ReleaseKernelMajor: "02"
   ReleaseKernelMinor: "33"
   UseExtSaveData: false
-  # To read the games and prepare TWiLight Menu++.
+  # To read the games.
   FileSystemAccess:
     - DirectSdmc
   MemoryType: Application
@@ -126,6 +126,8 @@ AccessControlInfo:
     - gsp::Gpu
     - gsp::Lcd
     - hid:USER
+    # To tell how much charge is left.
+    - mcu::HWC
     - ndm:u
     - ns:s
     - ptm:u

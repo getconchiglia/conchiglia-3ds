@@ -17,10 +17,12 @@ projects:
 
 - **Self-contained**: it includes [nds-bootstrap](https://github.com/DS-Homebrew/nds-bootstrap),
   the open source program that runs the games, and installs it when it is first needed.
-- **Saves**: created with the size each game needs, with up to ten for each game.
+- **Saves**: created with the size each game needs. A game can have up to ten save slots,
+  with names of your choice, and the launcher asks which one to play.
 - **Settings for each game**: language, region, speed, buttons, wide screen and cheats.
 - **Covers** from the SD card, or the icon of the game.
-- **Save sync**: optional, through a server you run yourself.
+- **Save sync**: optional, through a server you run yourself. Before a game starts, its save
+  is compared with the one on the server, and you choose what to do if they differ.
 - **Languages**: English, Italian, French, German and Spanish.
 
 ## Status
@@ -54,7 +56,19 @@ install the program that runs them.
 | X | Settings |
 | B | Settings of the selected game |
 | SELECT | Delete the selected game, after a confirmation |
+| R | Next page |
 | START | Quit |
+
+Hold L for more. The buttons on the screen light up and show what they do meanwhile:
+
+| Button | Action |
+| --- | --- |
+| L + A | Play, after choosing the save slot |
+| L + X | Synchronize the saves of the selected game |
+| L + B | Cheats of the selected game |
+| L + Up, L + Down | First or last game |
+| L + Left, L + Right | Previous or next letter, when sorted by title |
+| L + R | Previous page |
 
 The [user guide](docs/GUIDE.md) covers saves, covers, cheats, wide screen, save sync, and how
 to remove everything.

@@ -106,11 +106,37 @@ pub fn light(side: usize) -> Picture {
     })
 }
 
-/// A solid rounded shape, to be tinted: buttons, bars and switches.
-pub fn pill(width: usize, height: usize) -> Picture {
+/// A solid rectangle with rounded corners, to be tinted.
+pub fn solid(width: usize, height: usize, radius: f32) -> Picture {
     let (w, h) = (width as f32, height as f32);
     Picture::paint(width, height, |x, y| {
-        white(0.5 - distance(x, y, w, h, h.min(w) / 2.0).0)
+        white(0.5 - distance(x, y, w, h, radius).0)
+    })
+}
+
+/// The roundest one: buttons, bars and switches.
+pub fn pill(width: usize, height: usize) -> Picture {
+    solid(width, height, width.min(height) as f32 / 2.0)
+}
+
+/// A solid shape with these corners, to be tinted. An outline inside another is a hole.
+pub fn shape(width: usize, height: usize, outlines: &[&[(f32, f32)]]) -> Picture {
+    /// In each direction, for every pixel.
+    const SAMPLES: usize = 4;
+    let is_inside = |x: f32, y: f32| {
+        let edges = outlines
+            .iter()
+            .flat_map(|o| o.iter().zip(o.iter().cycle().skip(1)));
+        let crossed = edges.filter(|(a, b)| {
+            (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0)
+        });
+        crossed.count() % 2 == 1
+    };
+    Picture::paint(width, height, |x, y| {
+        let offset = |i: usize| (i as f32 + 0.5) / SAMPLES as f32 - 0.5;
+        let samples = (0..SAMPLES * SAMPLES)
+            .filter(|i| is_inside(x + offset(i % SAMPLES), y + offset(i / SAMPLES)));
+        white(samples.count() as f32 / (SAMPLES * SAMPLES) as f32)
     })
 }
 
@@ -131,6 +157,16 @@ mod tests {
         assert_eq!(alpha(&slab, 0, 0), 0);
         let brightness = |x, y| slab.rgba[(y * slab.width + x) * 4];
         assert!(brightness(28, SHADOW + 1) > brightness(28, 28) + 60);
+    }
+
+    #[test]
+    fn shapes_have_smooth_edges_and_holes() {
+        let square = |from, to| [(from, from), (to, from), (to, to), (from, to)];
+        let shape = shape(8, 8, &[&square(0.5, 7.0), &square(3.0, 5.0)]);
+        assert_eq!(alpha(&shape, 1, 1), 255);
+        assert_eq!(alpha(&shape, 3, 3), 0);
+        assert_eq!(alpha(&shape, 7, 1), 0);
+        assert!((120..136).contains(&alpha(&shape, 0, 2)));
     }
 
     #[test]

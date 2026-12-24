@@ -33,13 +33,23 @@ texts! {
     minimal, full, save_slot, buttons, changed, tweaks_reset, buttons_reset, up, down, left, right,
     widescreen, wide_no_patch, wide_luma, wide_module, cheats, cheats_missing, cheats_none,
     cheats_many, cheats_failed, tweaks_homebrew, preparing,
+    // While L is held
+    more, slot_pick, first, last, letter, page_up, sync_never,
+    // The save slots of a game
+    slots, slot_main, slot_number, slot_new, slot_new_help, slot_empty, slot_there_only, slot_ask,
+    slot_name, slot_shared, use_slot, rename, create, slot_delete_ask, slot_delete_all,
+    slot_delete_keeps, slot_delete_failed, here, there, today, yesterday, no_date, nothing,
     // Homebrew
     homebrew,
     // Sharing the saves
     cloud, cloud_server, cloud_user, cloud_token, cloud_now, cloud_missing, cloud_scan,
-    cloud_scan_how, cloud_scan_focus, cloud_scan_wrong, cloud_camera, cloud_working,
-    cloud_done, cloud_replaced, cloud_same, cloud_failed, cloud_anyway, cloud_offline,
-    cloud_unreachable, cloud_denied, cloud_full, cloud_untrusted, cloud_stopped,
+    cloud_scan_how, cloud_scan_focus, cloud_scan_wrong, cloud_camera, done,
+    cloud_working, cloud_done, cloud_replaced, cloud_same, cloud_failed, cloud_anyway,
+    cloud_offline, cloud_unreachable, cloud_denied, cloud_full, cloud_untrusted, cloud_stopped,
+    cloud_old_server, cloud_old_app,
+    // Before a game starts, if its save is another on the server
+    checking, sync_ask, sync_sends, sync_replaces, sync_both, sync_gone, synchronize, carry_on,
+    slot_gone, sync_game,
     // Installing nds-bootstrap
     install_ask, install_why, install, installing, install_failed,
     // Everywhere
@@ -100,7 +110,7 @@ const ENGLISH: Text = Text {
     async_card_read: "Asynchronous reads",
     minimal: "Minimal",
     full: "Full",
-    save_slot: "Save number",
+    save_slot: "Save slot",
     buttons: "Buttons",
     changed: "Changed",
     tweaks_reset: "Back to automatic",
@@ -131,6 +141,7 @@ const ENGLISH: Text = Text {
     cloud_scan_focus: "It has to be in focus: about 20 cm away.",
     cloud_scan_wrong: "That is not a code of Conchiglia Cloud.",
     cloud_camera: "The camera does not work ({}).",
+    done: "Done",
     cloud_working: "Synchronizing the saves. Hold B to stop.",
     cloud_done: "Saves sent: {}. Received: {}.",
     cloud_replaced: "Replaced by newer ones, and kept as .bak: {}.",
@@ -141,8 +152,10 @@ const ENGLISH: Text = Text {
     cloud_unreachable: "The server does not answer ({}).",
     cloud_denied: "The server refused the user or the token.",
     cloud_full: "The server accepts no more games. Those already there are shared.",
-    cloud_untrusted: "The answer is not from our server.",
+    cloud_untrusted: "What answers at that address is not Conchiglia Cloud.",
     cloud_stopped: "Stopped.",
+    cloud_old_server: "The server is too old for this version of Conchiglia. Update Conchiglia Cloud on the server.",
+    cloud_old_app: "The server is too new for this version of Conchiglia. Update Conchiglia on this console.",
     preparing: "Creating the save file. It may take a while.",
     install_ask: "Install nds-bootstrap?",
     install_why: "It runs the games. It goes in the memory of the console, without an icon in the HOME menu.",
@@ -155,6 +168,46 @@ const ENGLISH: Text = Text {
     launch_failed: "The game could not be started: {}",
     folder_failed: "The folder could not be opened: {}",
     not_saved: "The settings could not be saved: {}",
+    more: "More",
+    slot_pick: "Choose slot",
+    first: "First",
+    last: "Last",
+    letter: "Letter",
+    page_up: "Page up",
+    sync_never: "The save of this program cannot be synchronized.",
+    slots: "Save slots",
+    slot_main: "Main",
+    slot_number: "Slot {}",
+    slot_new: "New slot",
+    slot_new_help: "With a new slot you can start the game over without losing the other saves.",
+    slot_empty: "Empty",
+    slot_there_only: "Only on the cloud",
+    slot_ask: "Which save?",
+    slot_name: "Name of the slot",
+    slot_shared: "Synchronized",
+    use_slot: "Use",
+    rename: "Rename",
+    create: "Create",
+    slot_delete_ask: "Delete this save?",
+    slot_delete_all: "It is deleted from the cloud and from your other devices too.",
+    slot_delete_keeps: "A copy stays here, as .bak.",
+    slot_delete_failed: "The save could not be deleted: {}",
+    here: "This console: {}",
+    there: "Cloud: {}",
+    today: "today",
+    yesterday: "yesterday",
+    no_date: "unknown date",
+    nothing: "nothing",
+    checking: "Comparing the save with the cloud.",
+    sync_ask: "The save on the cloud is different",
+    sync_sends: "Synchronizing sends the one of this console to the cloud.",
+    sync_replaces: "Synchronizing puts the one of the cloud on this console.",
+    sync_both: "Both have changed. The most recent wins, and a copy of the other is kept.",
+    sync_gone: "It was deleted on another device. Synchronizing removes it from here too, and leaves a copy.",
+    synchronize: "Synchronize",
+    carry_on: "Continue",
+    slot_gone: "This save was deleted on another device. Choose another one to play.",
+    sync_game: "Synchronize this game",
 };
 
 const ITALIAN: Text = Text {
@@ -209,7 +262,7 @@ const ITALIAN: Text = Text {
     async_card_read: "Lettura asincrona",
     minimal: "Minima",
     full: "Completa",
-    save_slot: "Numero del salvataggio",
+    save_slot: "Slot di salvataggio",
     buttons: "Pulsanti",
     changed: "Modificati",
     tweaks_reset: "Torna ad automatico",
@@ -240,18 +293,21 @@ const ITALIAN: Text = Text {
     cloud_scan_focus: "Deve essere a fuoco: a circa 20 cm.",
     cloud_scan_wrong: "Non è un codice di Conchiglia Cloud.",
     cloud_camera: "La fotocamera non funziona ({}).",
+    done: "Fatto",
     cloud_working: "Sincronizzo i salvataggi. Tieni premuto B per fermare.",
     cloud_done: "Salvataggi inviati: {}. Ricevuti: {}.",
     cloud_replaced: "Sostituiti da altri più recenti, e conservati come .bak: {}.",
     cloud_same: "I salvataggi sono aggiornati.",
     cloud_failed: "Salvataggi non sincronizzati: {}",
-    cloud_anyway: "Premi di nuovo A per giocare con il salvataggio di questa console.",
+    cloud_anyway: "Premi di nuovo A per giocare con il salvataggio locale.",
     cloud_offline: "La console non è connessa.",
     cloud_unreachable: "Il server non risponde ({}).",
     cloud_denied: "Il server ha rifiutato l'utente o il token.",
     cloud_full: "Il server non accetta altri giochi. Quelli già presenti sono condivisi.",
-    cloud_untrusted: "La risposta non viene dal nostro server.",
+    cloud_untrusted: "A quell'indirizzo non risponde Conchiglia Cloud.",
     cloud_stopped: "Interrotto.",
+    cloud_old_server: "Il server è troppo vecchio per questa versione di Conchiglia. Aggiorna Conchiglia Cloud sul server.",
+    cloud_old_app: "Il server è troppo recente per questa versione di Conchiglia. Aggiorna Conchiglia su questa console.",
     preparing: "Creazione del salvataggio. Può richiedere un po' di tempo.",
     install_ask: "Installare nds-bootstrap?",
     install_why: "Serve per avviare i giochi. Va nella memoria interna della console, senza icona nel menu HOME.",
@@ -264,6 +320,46 @@ const ITALIAN: Text = Text {
     launch_failed: "Non è stato possibile avviare il gioco: {}",
     folder_failed: "Non è stato possibile aprire la cartella: {}",
     not_saved: "Non è stato possibile salvare le impostazioni: {}",
+    more: "Altro",
+    slot_pick: "Scegli slot",
+    first: "Primo",
+    last: "Ultimo",
+    letter: "Lettera",
+    page_up: "Pagina su",
+    sync_never: "Il salvataggio di questo programma non si può sincronizzare.",
+    slots: "Slot di salvataggio",
+    slot_main: "Principale",
+    slot_number: "Slot {}",
+    slot_new: "Nuovo slot",
+    slot_new_help: "Con un nuovo slot puoi ricominciare il gioco senza perdere gli altri salvataggi.",
+    slot_empty: "Vuoto",
+    slot_there_only: "Solo nel cloud",
+    slot_ask: "Quale salvataggio?",
+    slot_name: "Nome dello slot",
+    slot_shared: "Sincronizzato",
+    use_slot: "Usa",
+    rename: "Rinomina",
+    create: "Crea",
+    slot_delete_ask: "Eliminare questo salvataggio?",
+    slot_delete_all: "Viene eliminato anche dal cloud e dagli altri dispositivi.",
+    slot_delete_keeps: "Qui ne resta una copia, come .bak.",
+    slot_delete_failed: "Non è stato possibile eliminare il salvataggio: {}",
+    here: "Questa console: {}",
+    there: "Cloud: {}",
+    today: "oggi",
+    yesterday: "ieri",
+    no_date: "data sconosciuta",
+    nothing: "niente",
+    checking: "Confronto il salvataggio con il cloud.",
+    sync_ask: "Il salvataggio nel cloud è diverso",
+    sync_sends: "Sincronizzando invii al cloud quello di questa console.",
+    sync_replaces: "Sincronizzando metti su questa console quello del cloud.",
+    sync_both: "Sono cambiati entrambi. Vince il più recente, e dell'altro resta una copia.",
+    sync_gone: "È stato eliminato su un altro dispositivo. Sincronizzando viene tolto anche da qui, e ne resta una copia.",
+    synchronize: "Sincronizza",
+    carry_on: "Continua",
+    slot_gone: "Questo salvataggio è stato eliminato su un altro dispositivo. Scegline un altro per giocare.",
+    sync_game: "Sincronizza questo gioco",
 };
 
 const FRENCH: Text = Text {
@@ -318,7 +414,7 @@ const FRENCH: Text = Text {
     async_card_read: "Lecture asynchrone",
     minimal: "Minimale",
     full: "Complète",
-    save_slot: "Numéro de sauvegarde",
+    save_slot: "Emplacement",
     buttons: "Boutons",
     changed: "Modifiés",
     tweaks_reset: "Tout remettre en auto",
@@ -333,7 +429,7 @@ const FRENCH: Text = Text {
     wide_no_patch: "Il n'y a pas de patch écran large pour ce jeu. Désactivez-le dans les options du jeu pour jouer.",
     wide_luma: "L'écran large demande l'option \"Enable loading external FIRMs and modules\" de Luma3DS.",
     wide_module: "L'écran large demande Widescreen.cxi dans 3ds/conchiglia/widescreen.",
-    cheats: "Codes de triche",
+    cheats: "Triche",
     cheats_missing: "Les codes demandent la base usrcheat.dat dans 3ds/conchiglia.",
     cheats_none: "La base n'a pas de codes pour cette version du jeu.",
     cheats_many: "Trop de codes sont activés. Désactivez-en pour jouer.",
@@ -349,18 +445,21 @@ const FRENCH: Text = Text {
     cloud_scan_focus: "Il doit être net : à environ 20 cm.",
     cloud_scan_wrong: "Ce n'est pas un code de Conchiglia Cloud.",
     cloud_camera: "L'appareil photo ne marche pas ({}).",
+    done: "Terminé",
     cloud_working: "Synchronisation des sauvegardes. Maintenez B pour arrêter.",
     cloud_done: "Sauvegardes envoyées : {}. Reçues : {}.",
     cloud_replaced: "Remplacées par de plus récentes, et gardées en .bak : {}.",
     cloud_same: "Les sauvegardes sont à jour.",
     cloud_failed: "Sauvegardes non synchronisées : {}",
-    cloud_anyway: "Appuyez encore sur A pour jouer avec la sauvegarde de cette console.",
+    cloud_anyway: "Appuyez encore sur A pour jouer avec la sauvegarde locale.",
     cloud_offline: "La console n'est pas connectée.",
     cloud_unreachable: "Le serveur ne répond pas ({}).",
     cloud_denied: "Le serveur a refusé l'utilisateur ou le jeton.",
     cloud_full: "Le serveur n'accepte plus d'autres jeux. Ceux qui y sont déjà sont partagés.",
-    cloud_untrusted: "La réponse ne vient pas de notre serveur.",
+    cloud_untrusted: "Ce qui répond à cette adresse n'est pas Conchiglia Cloud.",
     cloud_stopped: "Arrêté.",
+    cloud_old_server: "Le serveur est trop ancien pour cette version de Conchiglia. Mettez à jour Conchiglia Cloud sur le serveur.",
+    cloud_old_app: "Le serveur est trop récent pour cette version de Conchiglia. Mettez à jour Conchiglia sur cette console.",
     preparing: "Création de la sauvegarde. Cela peut prendre du temps.",
     install_ask: "Installer nds-bootstrap ?",
     install_why: "Il sert à lancer les jeux. Il va dans la mémoire de la console, sans icône dans le menu HOME.",
@@ -373,6 +472,46 @@ const FRENCH: Text = Text {
     launch_failed: "Impossible de lancer le jeu : {}",
     folder_failed: "Impossible d'ouvrir le dossier : {}",
     not_saved: "Impossible d'enregistrer les paramètres : {}",
+    more: "Plus",
+    slot_pick: "Emplacement",
+    first: "Premier",
+    last: "Dernier",
+    letter: "Lettre",
+    page_up: "Page préc.",
+    sync_never: "La sauvegarde de ce programme ne peut pas être synchronisée.",
+    slots: "Emplacements de sauvegarde",
+    slot_main: "Principal",
+    slot_number: "Emplacement {}",
+    slot_new: "Nouvel emplacement",
+    slot_new_help: "Un nouvel emplacement permet de recommencer le jeu sans perdre les autres sauvegardes.",
+    slot_empty: "Vide",
+    slot_there_only: "Seulement sur le cloud",
+    slot_ask: "Quelle sauvegarde ?",
+    slot_name: "Nom de l'emplacement",
+    slot_shared: "Synchronisée",
+    use_slot: "Utiliser",
+    rename: "Renommer",
+    create: "Créer",
+    slot_delete_ask: "Supprimer cette sauvegarde ?",
+    slot_delete_all: "Elle est aussi supprimée du cloud et de vos autres appareils.",
+    slot_delete_keeps: "Une copie reste ici, en .bak.",
+    slot_delete_failed: "La sauvegarde n'a pas pu être supprimée : {}",
+    here: "Cette console : {}",
+    there: "Cloud : {}",
+    today: "aujourd'hui",
+    yesterday: "hier",
+    no_date: "date inconnue",
+    nothing: "rien",
+    checking: "Comparaison de la sauvegarde avec le cloud.",
+    sync_ask: "La sauvegarde du cloud est différente",
+    sync_sends: "Synchroniser envoie celle de cette console au cloud.",
+    sync_replaces: "Synchroniser met celle du cloud sur cette console.",
+    sync_both: "Les deux ont changé. La plus récente l'emporte, et une copie de l'autre est gardée.",
+    sync_gone: "Elle a été supprimée sur un autre appareil. Synchroniser l'enlève aussi d'ici, et laisse une copie.",
+    synchronize: "Synchroniser",
+    carry_on: "Continuer",
+    slot_gone: "Cette sauvegarde a été supprimée sur un autre appareil. Choisissez-en une autre pour jouer.",
+    sync_game: "Synchroniser ce jeu",
 };
 
 const GERMAN: Text = Text {
@@ -427,7 +566,7 @@ const GERMAN: Text = Text {
     async_card_read: "Asynchrones Lesen",
     minimal: "Minimal",
     full: "Vollständig",
-    save_slot: "Spielstand Nummer",
+    save_slot: "Speicherplatz",
     buttons: "Tasten",
     changed: "Geändert",
     tweaks_reset: "Alles auf automatisch",
@@ -458,18 +597,21 @@ const GERMAN: Text = Text {
     cloud_scan_focus: "Er muss scharf sein: etwa 20 cm entfernt.",
     cloud_scan_wrong: "Das ist kein Code von Conchiglia Cloud.",
     cloud_camera: "Die Kamera funktioniert nicht ({}).",
+    done: "Fertig",
     cloud_working: "Spielstände werden abgeglichen. Zum Anhalten B gedrückt halten.",
     cloud_done: "Spielstände gesendet: {}. Empfangen: {}.",
     cloud_replaced: "Durch neuere ersetzt und als .bak behalten: {}.",
     cloud_same: "Die Spielstände sind aktuell.",
     cloud_failed: "Spielstände nicht abgeglichen: {}",
-    cloud_anyway: "Drücke noch einmal A, um mit dem Spielstand dieser Konsole zu spielen.",
+    cloud_anyway: "Nochmals A drücken, um mit dem lokalen Stand zu spielen.",
     cloud_offline: "Die Konsole ist nicht verbunden.",
     cloud_unreachable: "Der Server antwortet nicht ({}).",
     cloud_denied: "Der Server hat Benutzer oder Token abgelehnt.",
     cloud_full: "Der Server nimmt keine weiteren Spiele an. Die vorhandenen werden geteilt.",
-    cloud_untrusted: "Die Antwort kommt nicht von unserem Server.",
+    cloud_untrusted: "Unter dieser Adresse antwortet nicht Conchiglia Cloud.",
     cloud_stopped: "Angehalten.",
+    cloud_old_server: "Der Server ist zu alt für diese Version von Conchiglia. Aktualisiere Conchiglia Cloud auf dem Server.",
+    cloud_old_app: "Der Server ist zu neu für diese Version von Conchiglia. Aktualisiere Conchiglia auf dieser Konsole.",
     preparing: "Der Spielstand wird erstellt. Das kann etwas dauern.",
     install_ask: "nds-bootstrap installieren?",
     install_why: "Es startet die Spiele. Es kommt in den Speicher der Konsole, ohne Symbol im HOME-Menü.",
@@ -482,6 +624,46 @@ const GERMAN: Text = Text {
     launch_failed: "Das Spiel konnte nicht gestartet werden: {}",
     folder_failed: "Der Ordner konnte nicht geöffnet werden: {}",
     not_saved: "Die Einstellungen konnten nicht gespeichert werden: {}",
+    more: "Mehr",
+    slot_pick: "Platz wählen",
+    first: "Anfang",
+    last: "Ende",
+    letter: "Buchstabe",
+    page_up: "Seite hoch",
+    sync_never: "Der Spielstand dieses Programms kann nicht abgeglichen werden.",
+    slots: "Speicherplätze",
+    slot_main: "Haupt-Spielstand",
+    slot_number: "Platz {}",
+    slot_new: "Neuer Platz",
+    slot_new_help: "Auf einem neuen Platz kannst du das Spiel neu beginnen, ohne die anderen Spielstände zu verlieren.",
+    slot_empty: "Leer",
+    slot_there_only: "Nur in der Cloud",
+    slot_ask: "Welcher Spielstand?",
+    slot_name: "Name des Platzes",
+    slot_shared: "Abgeglichen",
+    use_slot: "Benutzen",
+    rename: "Umbenennen",
+    create: "Anlegen",
+    slot_delete_ask: "Diesen Spielstand löschen?",
+    slot_delete_all: "Er wird auch in der Cloud und auf deinen anderen Geräten gelöscht.",
+    slot_delete_keeps: "Hier bleibt eine Kopie als .bak.",
+    slot_delete_failed: "Der Spielstand konnte nicht gelöscht werden: {}",
+    here: "Diese Konsole: {}",
+    there: "Cloud: {}",
+    today: "heute",
+    yesterday: "gestern",
+    no_date: "Datum unbekannt",
+    nothing: "nichts",
+    checking: "Der Spielstand wird mit der Cloud verglichen.",
+    sync_ask: "In der Cloud ist ein anderer Spielstand",
+    sync_sends: "Abgleichen schickt den dieser Konsole in die Cloud.",
+    sync_replaces: "Abgleichen holt den aus der Cloud auf diese Konsole.",
+    sync_both: "Beide haben sich geändert. Der neuere gewinnt, vom anderen bleibt eine Kopie.",
+    sync_gone: "Er wurde auf einem anderen Gerät gelöscht. Abgleichen entfernt ihn auch hier und behält eine Kopie.",
+    synchronize: "Abgleichen",
+    carry_on: "Weiter",
+    slot_gone: "Dieser Spielstand wurde auf einem anderen Gerät gelöscht. Wähle einen anderen, um zu spielen.",
+    sync_game: "Dieses Spiel abgleichen",
 };
 
 const SPANISH: Text = Text {
@@ -536,7 +718,7 @@ const SPANISH: Text = Text {
     async_card_read: "Lectura asíncrona",
     minimal: "Mínima",
     full: "Completa",
-    save_slot: "Número de partida",
+    save_slot: "Ranura de guardado",
     buttons: "Botones",
     changed: "Cambiados",
     tweaks_reset: "Volver a automático",
@@ -567,6 +749,7 @@ const SPANISH: Text = Text {
     cloud_scan_focus: "Tiene que estar enfocado: a unos 20 cm.",
     cloud_scan_wrong: "No es un código de Conchiglia Cloud.",
     cloud_camera: "La cámara no funciona ({}).",
+    done: "Listo",
     cloud_working: "Sincronizando las partidas. Mantén B para parar.",
     cloud_done: "Partidas enviadas: {}. Recibidas: {}.",
     cloud_replaced: "Sustituidas por otras más recientes y guardadas como .bak: {}.",
@@ -577,8 +760,10 @@ const SPANISH: Text = Text {
     cloud_unreachable: "El servidor no responde ({}).",
     cloud_denied: "El servidor ha rechazado el usuario o el token.",
     cloud_full: "El servidor no acepta más juegos. Los que ya tiene se comparten.",
-    cloud_untrusted: "La respuesta no viene de nuestro servidor.",
+    cloud_untrusted: "Lo que responde en esa dirección no es Conchiglia Cloud.",
     cloud_stopped: "Interrumpido.",
+    cloud_old_server: "El servidor es demasiado antiguo para esta versión de Conchiglia. Actualiza Conchiglia Cloud en el servidor.",
+    cloud_old_app: "El servidor es demasiado nuevo para esta versión de Conchiglia. Actualiza Conchiglia en esta consola.",
     preparing: "Creando la partida guardada. Puede tardar un poco.",
     install_ask: "¿Instalar nds-bootstrap?",
     install_why: "Sirve para iniciar los juegos. Va en la memoria de la consola, sin icono en el menú HOME.",
@@ -591,6 +776,46 @@ const SPANISH: Text = Text {
     launch_failed: "No se ha podido iniciar el juego: {}",
     folder_failed: "No se ha podido abrir la carpeta: {}",
     not_saved: "No se han podido guardar los ajustes: {}",
+    more: "Más",
+    slot_pick: "Elegir ranura",
+    first: "Primero",
+    last: "Último",
+    letter: "Letra",
+    page_up: "Pág. ant.",
+    sync_never: "La partida de este programa no se puede sincronizar.",
+    slots: "Ranuras de guardado",
+    slot_main: "Principal",
+    slot_number: "Ranura {}",
+    slot_new: "Nueva ranura",
+    slot_new_help: "Con una nueva ranura puedes empezar el juego de nuevo sin perder las otras partidas.",
+    slot_empty: "Vacía",
+    slot_there_only: "Solo en la nube",
+    slot_ask: "¿Qué partida?",
+    slot_name: "Nombre de la ranura",
+    slot_shared: "Sincronizada",
+    use_slot: "Usar",
+    rename: "Renombrar",
+    create: "Crear",
+    slot_delete_ask: "¿Eliminar esta partida?",
+    slot_delete_all: "También se elimina de la nube y de tus otros dispositivos.",
+    slot_delete_keeps: "Aquí queda una copia, como .bak.",
+    slot_delete_failed: "No se ha podido eliminar la partida: {}",
+    here: "Esta consola: {}",
+    there: "Nube: {}",
+    today: "hoy",
+    yesterday: "ayer",
+    no_date: "fecha desconocida",
+    nothing: "nada",
+    checking: "Comparando la partida con la nube.",
+    sync_ask: "La partida de la nube es diferente",
+    sync_sends: "Al sincronizar se envía a la nube la de esta consola.",
+    sync_replaces: "Al sincronizar se pone en esta consola la de la nube.",
+    sync_both: "Las dos han cambiado. Gana la más reciente, y queda una copia de la otra.",
+    sync_gone: "Se eliminó en otro dispositivo. Al sincronizar se quita también de aquí, y queda una copia.",
+    synchronize: "Sincronizar",
+    carry_on: "Continuar",
+    slot_gone: "Esta partida se eliminó en otro dispositivo. Elige otra para jugar.",
+    sync_game: "Sincronizar este juego",
 };
 
 /// The languages the user can choose from.
@@ -615,6 +840,57 @@ pub fn of(language: Language) -> &'static Text {
 /// Puts a value in place of `{}`.
 pub fn fill(text: &str, value: impl ToString) -> String {
     text.replacen("{}", &value.to_string(), 1)
+}
+
+/// When something happened, for the user. Both times are by the clock of the console, which
+/// shows the local one.
+pub fn date(language: Language, seconds: u64, now: u64) -> String {
+    const DAY: u64 = 24 * 60 * 60;
+    let text = of(language);
+    // Before there was a DS, so it cannot be right.
+    if seconds < 365 * DAY {
+        return text.no_date.to_owned();
+    }
+    let time = format!("{:02}:{:02}", seconds / 3600 % 24, seconds / 60 % 60);
+    let (then, today) = (seconds / DAY, now / DAY);
+    let (year, month, day) = calendar(then);
+    let is_this_year = calendar(today).0 == year;
+    // Not everyone who reads English puts the day first.
+    let name = MONTHS[month as usize - 1];
+    let day = match (today.checked_sub(then), language) {
+        (Some(0), _) => text.today.to_owned(),
+        (Some(1), _) => text.yesterday.to_owned(),
+        // Nobody needs the time after so long.
+        (_, Language::English | Language::Japanese) if !is_this_year => {
+            return format!("{day} {name} {year}");
+        }
+        (_, Language::German) if !is_this_year => {
+            return format!("{day:02}.{month:02}.{year}");
+        }
+        _ if !is_this_year => return format!("{day:02}/{month:02}/{year}"),
+        (_, Language::English | Language::Japanese) => format!("{day} {name}"),
+        (_, Language::German) => format!("{day:02}.{month:02}."),
+        _ => format!("{day:02}/{month:02}"),
+    };
+    format!("{day} {time}")
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The year, month and day that are so many days after the first of 1970.
+fn calendar(days: u64) -> (u64, u64, u64) {
+    // Counted from a first of March, so that the day that is not always there comes last.
+    let days = days + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let is_next = month >= 10;
+    let month = if is_next { month - 9 } else { month + 3 };
+    (era * 400 + year + u64::from(is_next), month, day)
 }
 
 /// Whether our own font has every character. The font of the console, which has
@@ -659,6 +935,20 @@ pub fn wrap(text: &str, max: f32, lines: usize, width: impl Fn(&str) -> f32) -> 
     wrapped
 }
 
+/// Breaks text anywhere, for what has no words.
+pub fn fold(text: &str, max: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for c in text.chars() {
+        let line = lines.last_mut().expect("never empty");
+        line.push(c);
+        if width(line) > max && line.chars().count() > 1 {
+            line.pop();
+            lines.push(c.to_string());
+        }
+    }
+    lines
+}
+
 fn with_ellipsis(line: &str, shortened: bool) -> String {
     if shortened {
         format!("{}…", line.trim_end())
@@ -686,6 +976,34 @@ mod tests {
     }
 
     #[test]
+    fn tells_when_it_was() {
+        let days = [0, 58, 59, 11_016, 11_017, 20_811, 47_540];
+        let dates = [
+            (1970, 1, 1),
+            (1970, 2, 28),
+            (1970, 3, 1),
+            (2000, 2, 29),
+            (2000, 3, 1),
+            (2026, 12, 24),
+            (2100, 2, 28),
+        ];
+        assert_eq!(days.map(calendar), dates);
+        let now = 20_811 * 86_400 + 60;
+        let shown = |ago| date(Language::Italian, now - ago, now);
+        assert_eq!(shown(0), "oggi 00:01");
+        assert_eq!(shown(61), "ieri 23:59");
+        assert_eq!(shown(86_400 * 2), "22/12 00:01");
+        assert_eq!(shown(86_400 * 360), "29/12/2025");
+        let shown = |language, ago| date(language, now - ago, now);
+        assert_eq!(shown(Language::German, 86_400 * 2), "22.12. 00:01");
+        assert_eq!(shown(Language::English, 86_400 * 2), "22 Dec 00:01");
+        assert_eq!(shown(Language::English, 86_400 * 360), "29 Dec 2025");
+        assert_eq!(date(Language::English, 0, now), "unknown date");
+        // The clock may have been put back.
+        assert_eq!(date(Language::French, now + 86_400, now), "25/12 00:01");
+    }
+
+    #[test]
     fn wraps_and_shortens() {
         let wrap = |text, max, lines| wrap(text, max, lines, |t| t.chars().count() as f32);
         assert_eq!(wrap("one two three", 8.0, 3), ["one two", "three"]);
@@ -693,6 +1011,10 @@ mod tests {
         assert_eq!(wrap("one two three", 7.0, 1), ["one tw…"]);
         assert_eq!(wrap("incomprehensible", 6.0, 2), ["incom…"]);
         assert_eq!(wrap("", 6.0, 2), [""]);
+        let fold = |text, max| fold(text, max, |t| t.chars().count() as f32);
+        assert_eq!(fold("a token", 3.0), ["a t", "oke", "n"]);
+        assert_eq!(fold("", 3.0), [""]);
+        assert_eq!(fold("ab", 0.5), ["a", "b"]);
         assert_eq!(fill("{} games", 3), "3 games");
     }
 }

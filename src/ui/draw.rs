@@ -187,6 +187,27 @@ impl Font {
             Self::Keys => 17.0,
         }
     }
+
+    /// From the top of a line to where its letters stand.
+    fn baseline(self) -> f32 {
+        match self {
+            Self::Small => 12.0,
+            Self::Body => 16.0,
+            Self::Title => 21.0,
+            Self::Keys => 18.0,
+        }
+    }
+
+    /// From the top of a line to the middle of its capital letters, or of the symbols.
+    pub fn middle(self) -> f32 {
+        let height = match self {
+            Self::Small => 8.0,
+            Self::Body => 11.0,
+            Self::Title => 15.0,
+            Self::Keys => 17.0,
+        };
+        self.baseline() - height / 2.0
+    }
 }
 
 /// The size the letters of a .bcfnt have in its textures.
@@ -476,6 +497,13 @@ impl<'gfx> Canvas<'gfx> {
                 color.0,
             );
         }
+    }
+
+    /// Writes beside other things. `middle` is where the capital letters of [`Font::Body`]
+    /// have their middle, and smaller ones stand on the same line.
+    pub fn label(&self, font: Font, x: f32, middle: f32, color: Color, align: Align, text: &str) {
+        let line = middle - Font::Body.middle() + Font::Body.baseline();
+        self.text(font, x, line - font.baseline(), color, align, text);
     }
 
     pub fn width(&self, font: Font, text: &str) -> f32 {

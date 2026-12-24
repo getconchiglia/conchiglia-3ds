@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use conchiglia_core::index::{Index, Stamp};
-use conchiglia_core::library::{Game, Listing, SortMode, arrange, stem};
+use conchiglia_core::library::{Game, Listing, SortMode, arrange, searchable, stem};
 use conchiglia_core::nds::{Language, RomInfo};
 use conchiglia_core::store::Stats;
 
@@ -101,6 +101,30 @@ impl Library {
         self.games = order.iter().filter_map(|i| games[*i].take()).collect();
         order.iter().position(|i| *i == selected).unwrap_or(0)
     }
+
+    /// Where the games with the next initial begin, or those with the one before. That is
+    /// the initial of `selected` itself, unless it is the first of them. They have to be in
+    /// order of title.
+    pub fn letter(&self, language: Language, selected: usize, after: bool) -> usize {
+        let initial = |at: usize| initial(&self.games[at].title(language));
+        if after {
+            let mut others = selected + 1..self.games.len();
+            let other = others.find(|i| initial(*i) != initial(selected));
+            return other.unwrap_or(selected);
+        }
+        let Some(before) = selected.checked_sub(1) else {
+            return 0;
+        };
+        let wanted = initial(before);
+        let same = (0..before).rev().take_while(|i| initial(*i) == wanted);
+        same.last().unwrap_or(before)
+    }
+}
+
+/// What comes before the letters is all the same, such as digits.
+fn initial(title: &str) -> Option<char> {
+    let first = searchable(title).chars().next();
+    first.filter(|c| c.is_alphabetic())
 }
 
 fn read(path: &Path, index: &mut Index<RomInfo>) -> io::Result<(u64, RomInfo)> {
@@ -160,6 +184,27 @@ mod tests {
         fs::remove_file(file("a.nds")).unwrap();
         assert!(library.delete(0).is_err());
         assert_eq!(library.games.len(), 2);
+    }
+
+    #[test]
+    fn jumps_from_letter_to_letter() {
+        let card = tempfile::tempdir().unwrap();
+        for (i, title) in ["1", "2 b", "Alba", "Età", "éclair", "Zoo"]
+            .iter()
+            .enumerate()
+        {
+            let rom = synthetic_rom("T", "AAAE", title, 0);
+            fs::write(card.path().join(format!("{i}.nds")), rom).unwrap();
+        }
+        let mut index = Index::load(card.path().join("index.jsonl"));
+        let mut library = Library::load(card.path(), false, &mut index, |_, _, _| {}).unwrap();
+        let language = Language::English;
+        library.sort(SortMode::Title, &Stats::default(), language, 0);
+        let jump = |after| [0, 1, 2, 3, 4, 5].map(|i| library.letter(language, i, after));
+        assert_eq!(jump(true), [2, 2, 3, 5, 5, 5]);
+        assert_eq!(jump(false), [0, 0, 0, 2, 3, 3]);
+        assert_eq!(Library::default().letter(language, 0, true), 0);
+        assert_eq!(Library::default().letter(language, 0, false), 0);
     }
 
     #[test]

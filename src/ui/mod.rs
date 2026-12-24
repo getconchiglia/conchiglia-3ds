@@ -15,11 +15,11 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs;
 use std::io;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use ctru::applets::swkbd::{Button, ButtonConfig, Kind, SoftwareKeyboard};
 use ctru::services::ac::{Ac, NetworkStatus};
 use ctru::services::am::Am;
 use ctru::services::apt::{Apt, Chainloader};
@@ -32,27 +32,31 @@ use ctru::services::soc::Soc;
 use conchiglia_3ds::bootstrap::{self, Package, Title};
 use conchiglia_3ds::browser::{Browser, on_card};
 use conchiglia_3ds::cheats::{self, Cheats, Entry, WriteError};
-use conchiglia_3ds::cloud;
+use conchiglia_3ds::cloud::{self, Shared};
 use conchiglia_3ds::compat::{Compat, Table};
-use conchiglia_3ds::config::{self, Config, cloud_file, index_file, stats_file};
-use conchiglia_3ds::grid::Grid;
+use conchiglia_3ds::config::{self, Config, copies_folder, index_file, stats_file};
+use conchiglia_3ds::grid::{Direction, Grid};
 use conchiglia_3ds::homebrew;
 use conchiglia_3ds::http::Http;
+use conchiglia_3ds::keyboard::{self, KEY, KEYS as KEYBOARD_KEYS, Key, Keyboard, Page};
 use conchiglia_3ds::library::Library;
 use conchiglia_3ds::qr;
-use conchiglia_3ds::text::{self, LANGUAGES, Text, fill, wrap};
+use conchiglia_3ds::text::{self, LANGUAGES, Text, fill, fold, wrap};
 use conchiglia_3ds::tweaks::{
     self, AllTweaks, AsyncRead, DsiMode, GameLanguage, KEYS, Region, Row, Tweaks,
 };
 use conchiglia_3ds::widescreen::{self, Outcome};
-use conchiglia_core::cloud::sync::{self, Item, State};
-use conchiglia_core::cloud::{Account, Client, Error};
+use conchiglia_core::cloud::sync::{self, Difference, Item, Local, Report, State};
+use conchiglia_core::cloud::{Account, Client, Error, key as shared_key};
 use conchiglia_core::index::Index;
 use conchiglia_core::library::{Game, SortMode, unix_seconds};
 use conchiglia_core::nds::Language;
+use conchiglia_core::slots::{self, Names, Slot, Slots};
 use conchiglia_core::store::{self, Stats};
 
-use art::{Art, BAR, COVER, CoverReader, DIALOG, PANEL, ROW, TILE};
+use art::{
+    Art, BAR, BATTERY, CHARGE, CHARGE_AT, COVER, CoverReader, DIALOG, PANEL, ROW, SYMBOL, TILE,
+};
 use audio::{Player, Sound};
 use camera::{Camera, CodeReader};
 use draw::{
@@ -60,15 +64,24 @@ use draw::{
 };
 use input::{Action, Input};
 use short_name::short_name;
+use system::Battery;
 
 const ROOT: &str = "sdmc:/";
 /// Where the hints begin on the lower screen.
 const HINTS_TOP: f32 = 207.0;
+/// The middle of what is written in some places: see [`Canvas::label`].
+const HEADER_MIDDLE: f32 = 21.5;
+const FOOTER_MIDDLE: f32 = 225.5;
+const HINTS_MIDDLE: f32 = 223.5;
+/// From the top of a row.
+const ROW_MIDDLE: f32 = 16.5;
+/// From the side of a row to what is in it.
+const ROW_MARGIN: f32 = 14.0;
 
 const GAMES: Grid = Grid {
     columns: 6,
     visible_rows: 4,
-    origin: (15.0, 7.0),
+    origin: (15.0, 8.0),
     cell: TILE,
     gap: 5.0,
 };
@@ -79,24 +92,35 @@ const LIST: Grid = Grid {
     cell: ROW,
     gap: 5.0,
 };
-/// How long X must be held to delete a game.
+/// Where the windows are.
+const DIALOG_AT: (f32, f32) = (16.0, 40.0);
+/// How long X must be held to delete a game or a save.
 const DELETE_FRAMES: u32 = 90;
-/// Where the hints begin in the window that asks about it.
-const DELETE_HINTS: f32 = 162.0;
+/// Where the hints begin in the windows that ask something, and their middle.
+const DIALOG_HINTS: f32 = 162.0;
+const DIALOG_MIDDLE: f32 = 175.5;
+/// The buttons in the hints, and those that do something else because L is held.
+const KEY_COLOR: Color = Color::rgba(252, 246, 240, 234);
+const LIT: Color = PEACH;
+/// How often to ask for the charge of the battery.
+const BATTERY_PACE: Duration = Duration::from_secs(5);
 
 pub fn run() {
     let apt = Apt::new().expect("APT");
     let mut hid = Hid::new().expect("HID");
     let gfx = Gfx::new().expect("GFX");
     let canvas = Canvas::new(&gfx);
-    let mut app = App::new(&apt, &gfx, &canvas, PathBuf::from(ROOT));
+    let mut app = App::new(&apt, &canvas, PathBuf::from(ROOT));
     app.open_library();
     // What was played since the last time, and what other devices have sent.
     app.sync_all(false);
 
     let mut input = Input::default();
     while apt.main_loop() {
-        if let Some(action) = input.read(&mut hid) {
+        let was_typing = matches!(app.view, View::Typing(_));
+        let action = input.read(&mut hid, was_typing);
+        app.l_held = input.l_held();
+        if let Some(action) = action {
             match app.act(action) {
                 Flow::Stay => {}
                 Flow::Quit => break,
@@ -106,6 +130,10 @@ pub fn run() {
                     break;
                 }
             }
+        }
+        if was_typing && !matches!(app.view, View::Typing(_)) {
+            // Lifting it must not select what was behind the keyboard.
+            input.forget_stylus();
         }
         app.hold(&mut input);
         app.animate();
@@ -130,10 +158,14 @@ enum View {
     /// What its buttons do.
     Keys,
     Cheats(CheatList),
+    /// Its saves.
+    Slots(SlotList),
     /// Sharing the saves.
     Cloud,
     /// Reading the QR code that sets that up.
     Scan(Scan),
+    /// Or typing it.
+    Typing(Typing),
 }
 
 struct Scan {
@@ -145,11 +177,97 @@ struct Scan {
     wrong: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Typed {
+    /// By its place in [`CLOUD_ROWS`].
+    Cloud(usize),
+    /// The name of a slot, which may be a new one. The rest is as in [`SlotList`].
+    Slot { number: u8, playing: bool },
+}
+
+struct Typing {
+    what: Typed,
+    keyboard: Keyboard,
+    /// What fits around the caret on the lower screen.
+    near: [String; 2],
+    /// Everything, for the upper screen.
+    lines: Vec<String>,
+}
+
+impl Typing {
+    /// Room for the text on each screen.
+    const NEAR: f32 = ROW.0 - 32.0;
+    const LINE: f32 = PANEL.0 - 44.0;
+
+    fn new(canvas: &Canvas, what: Typed, text: &str) -> Self {
+        let mut keyboard = Keyboard::new(text, keyboard::MAX);
+        if let Typed::Slot { .. } = what {
+            keyboard = Keyboard::new(text, slots::MAX_NAME);
+            if text.is_empty() {
+                keyboard.page = Page::Capital;
+            }
+        }
+        let mut typing = Self {
+            what,
+            keyboard,
+            near: Default::default(),
+            lines: Vec::new(),
+        };
+        typing.measure(canvas);
+        typing
+    }
+
+    /// Only when something changes, since measuring text is slow.
+    fn measure(&mut self, canvas: &Canvas) {
+        let width = |text: &str| canvas.width(Font::Body, text);
+        let near = self.keyboard.around_caret(Self::NEAR, width);
+        self.near = near.map(str::to_owned);
+        self.lines = fold(&self.keyboard.text(), Self::LINE, width);
+    }
+}
+
+/// The save slots of the selected game.
+struct SlotList {
+    slots: Vec<Slot>,
+    /// The number of the next new one, if there is room.
+    free: Option<u8>,
+    /// The game starts with the one that is chosen.
+    playing: bool,
+}
+
+impl SlotList {
+    /// With a row to add one.
+    fn len(&self) -> usize {
+        self.slots.len() + usize::from(self.free.is_some())
+    }
+}
+
+/// Whether there is anything to delete. The first slot is always there.
+fn can_delete(slot: &Slot) -> bool {
+    slot.number > 0 || slot.is_used() || slot.name.is_some()
+}
+
+/// Which saves to share.
+#[derive(Clone, Copy)]
+enum Share {
+    All,
+    /// All those of the selected game.
+    Game,
+    /// One of them.
+    Slot(u8),
+    /// Only the names that the user has changed.
+    Names,
+}
+
+type Online = Client<Http<fn(SocketAddr) -> io::Result<TcpStream>>>;
+
 /// The cheats of the selected game.
 struct CheatList {
     cheats: Cheats,
     /// The open folder, by its place in the list.
     folder: Option<usize>,
+    /// Opened from the games and not from the settings of this one.
+    direct: bool,
 }
 
 impl CheatList {
@@ -269,6 +387,18 @@ fn title_for(game: &Game) -> &'static Title {
     }
 }
 
+/// What the hint at `x` does.
+fn tapped(hints: &[(Hint, f32, f32)], x: f32) -> Option<Action> {
+    let mut hints = hints.iter();
+    let (hint, ..) = hints.find(|(_, left, right)| (*left..*right).contains(&x))?;
+    Some(hint.action)
+}
+
+/// By the clock of the console, which shows the local time.
+fn now() -> u64 {
+    unix_seconds(SystemTime::now())
+}
+
 fn approach(from: f32, to: f32, by: f32) -> f32 {
     if (to - from).abs() < 0.4 {
         to
@@ -287,7 +417,6 @@ type Lines = Rc<Vec<String>>;
 
 struct App<'a> {
     apt: &'a Apt,
-    gfx: &'a Gfx,
     canvas: &'a Canvas<'a>,
     art: Art,
     player: Option<Player>,
@@ -296,13 +425,19 @@ struct App<'a> {
     console_language: Language,
     stats: Stats,
     tweaks: AllTweaks,
+    shared: Shared,
     library: Library,
     view: View,
     games: Place,
     list: Place,
-    /// The game about to be deleted, and for how many frames that has been
-    /// confirmed. Any other game may be selected only after answering.
+    /// This changes what the other buttons do: see [`App::has_more`].
+    l_held: bool,
+    /// The selected game or slot is about to be deleted, and for how many frames that
+    /// has been confirmed. Any other may be selected only after answering.
     deleting: Option<u32>,
+    /// The save of the selected game is another on the server, so the user has to say
+    /// what to do before it starts.
+    asking_sync: Option<Difference>,
     /// nds-bootstrap has to be installed to start the selected game.
     asking_install: bool,
     /// Something long that is going on, and how much of it is done, up to 1.
@@ -313,6 +448,8 @@ struct App<'a> {
     message: Option<String>,
     cover: Option<Cover>,
     covers: CoverReader,
+    battery: Option<Battery>,
+    battery_read: Instant,
     /// Frames since the selected game changed.
     still: u32,
     glow: [f32; 3],
@@ -328,7 +465,7 @@ struct Hint {
 }
 
 impl<'a> App<'a> {
-    fn new(apt: &'a Apt, gfx: &'a Gfx, canvas: &'a Canvas<'a>, root: PathBuf) -> Self {
+    fn new(apt: &'a Apt, canvas: &'a Canvas<'a>, root: PathBuf) -> Self {
         // A restart that was never carried out must not start a game later.
         // And DS cartridges must have their usual picture again.
         let message = config::adopt(&root)
@@ -338,7 +475,6 @@ impl<'a> App<'a> {
             .map(|e| e.to_string());
         Self {
             apt,
-            gfx,
             canvas,
             art: Art::paint(),
             player: Player::new(),
@@ -346,17 +482,22 @@ impl<'a> App<'a> {
             console_language: console_language(),
             stats: store::load(&stats_file(&root)),
             tweaks: AllTweaks::load(&root),
+            shared: Shared::load(&root),
             library: Library::default(),
             view: View::Games,
             games: Place::default(),
             list: Place::default(),
+            l_held: false,
             deleting: None,
+            asking_sync: None,
             asking_install: false,
             working: None,
             cloud_down: false,
             message,
             cover: None,
             covers: CoverReader::new(root.clone()),
+            battery: Battery::read(),
+            battery_read: Instant::now(),
             still: 0,
             glow: [124.0, 92.0, 255.0],
             started: Instant::now(),
@@ -473,10 +614,27 @@ impl<'a> App<'a> {
             // And one to put them all back.
             View::Keys => (&LIST, KEYS.len() + 1),
             View::Cheats(list) => (&LIST, list.len()),
+            View::Slots(list) => (&LIST, list.len()),
             View::Cloud => (&LIST, CLOUD_ROWS.len()),
-            View::Scan(_) => (&LIST, 0),
+            View::Scan(_) | View::Typing(_) => (&LIST, 0),
             View::Folders(browser) => (&LIST, browser.folders.len()),
         }
+    }
+
+    /// Whether the buttons do something else now, because L is held. Not in the windows, nor
+    /// where there is nothing to move through.
+    fn has_more(&self) -> bool {
+        let is_asking = self.message.is_some()
+            || self.deleting.is_some()
+            || self.asking_sync.is_some()
+            || self.asking_install
+            || self.working.is_some();
+        self.l_held && !is_asking && self.cells().1 > 0
+    }
+
+    /// Whether the initials of the games are in order.
+    fn has_letters(&self) -> bool {
+        matches!(self.view, View::Games) && self.config.sort == SortMode::Title
     }
 
     fn place(&mut self) -> &mut Place {
@@ -497,7 +655,7 @@ impl<'a> App<'a> {
         if self.deleting.is_some() {
             // Only holding deletes: see `hold`. A is ignored, as it could have
             // been pressed by habit.
-            let on_cancel = |x, y| y >= DELETE_HINTS && x < self.delete_hold_left();
+            let on_cancel = |x, y| y >= DIALOG_HINTS && x < self.delete_hold_left();
             if match action {
                 Action::Back | Action::Select | Action::Quit => true,
                 Action::Tap(x, y) => on_cancel(x, y),
@@ -508,10 +666,13 @@ impl<'a> App<'a> {
             }
             return Flow::Stay;
         }
+        if self.asking_sync.is_some() {
+            return self.answer_sync(action);
+        }
         if self.asking_install {
             // A is ignored, as when deleting.
-            let tapped_right = |x, y| y >= DELETE_HINTS && x >= self.install_left();
-            let tapped_left = |x, y| y >= DELETE_HINTS && x < self.install_left();
+            let tapped_right = |x, y| y >= DIALOG_HINTS && x >= self.install_left();
+            let tapped_left = |x, y| y >= DIALOG_HINTS && x < self.install_left();
             match action {
                 Action::X => return self.install_and_launch(),
                 Action::Tap(x, y) if tapped_right(x, y) => return self.install_and_launch(),
@@ -524,23 +685,31 @@ impl<'a> App<'a> {
             }
             return Flow::Stay;
         }
+        // The hints are tapped as everywhere else, and the keys act before the stylus
+        // leaves them: see `hold`.
+        if matches!(self.view, View::Typing(_)) && !matches!(action, Action::Tap(..)) {
+            self.type_with_buttons(action);
+            return Flow::Stay;
+        }
         let (grid, len) = self.cells();
         match action {
             Action::Quit => return Flow::Quit,
             Action::Go(direction) => {
-                let place = self.place();
-                let to = grid.step(place.selected, len, direction);
+                let selected = self.place().selected;
+                let to = match direction {
+                    Direction::LetterBefore | Direction::LetterAfter if self.has_letters() => {
+                        let after = direction == Direction::LetterAfter;
+                        self.library.letter(self.language(), selected, after)
+                    }
+                    _ => grid.step(selected, len, direction),
+                };
                 self.select(to);
             }
             Action::Drag(by) => self.place().drag(grid, len, by),
             Action::Fling(speed) => self.place().speed = speed,
             Action::Tap(x, y) if y >= HINTS_TOP => {
-                let tapped = self
-                    .hints()
-                    .into_iter()
-                    .find(|(_, left, right)| (*left..*right).contains(&x));
-                if let Some((hint, ..)) = tapped {
-                    return self.act(hint.action);
+                if let Some(action) = tapped(&self.hints(), x) {
+                    return self.act(action);
                 }
             }
             Action::Tap(x, y) => {
@@ -577,7 +746,9 @@ impl<'a> App<'a> {
 
     fn press(&mut self, action: Action) -> Flow {
         match (&self.view, action) {
-            (View::Games, Action::Confirm) => return self.launch(),
+            (View::Games, Action::Confirm) => return self.launch(self.l_held),
+            (View::Games, Action::X) if self.l_held => self.sync_game(),
+            (View::Games, Action::Back) if self.l_held => self.open_cheats(true),
             (View::Games, Action::X) => {
                 self.play(Sound::Open);
                 self.show(View::Settings);
@@ -628,15 +799,41 @@ impl<'a> App<'a> {
                 self.show_tweaks(Some(Row::Keys));
             }
             (View::Cheats(_), Action::Confirm) => self.change_cheat(),
-            (View::Cheats(_), Action::Back) => {
+            (View::Cheats(list), Action::Back) => {
+                let direct = list.direct;
                 self.play(Sound::Close);
                 if let View::Cheats(list) = &mut self.view
                     && let Some(folder) = list.folder.take()
                 {
                     self.list = Place::default();
                     self.select_at_once(folder);
+                } else if direct {
+                    self.show(View::Games);
                 } else {
                     self.show_tweaks(Some(Row::Cheats));
+                }
+            }
+            (View::Slots(_), Action::Confirm) => return self.choose_slot(),
+            (View::Slots(list), Action::X) => {
+                if let Some(slot) = list.slots.get(self.list.selected) {
+                    let (number, playing) = (slot.number, list.playing);
+                    let name = slot.name.clone().unwrap_or_default();
+                    self.type_name(number, playing, &name);
+                }
+            }
+            (View::Slots(list), Action::Select) => {
+                if list.slots.get(self.list.selected).is_some_and(can_delete) {
+                    self.play(Sound::Open);
+                    self.deleting = Some(0);
+                }
+            }
+            (View::Slots(list), Action::Back) => {
+                let playing = list.playing;
+                self.play(Sound::Close);
+                if playing {
+                    self.show(View::Games);
+                } else {
+                    self.show_tweaks(Some(Row::SaveSlot));
                 }
             }
             (View::Cloud, Action::Confirm) => self.change_cloud(),
@@ -736,7 +933,8 @@ impl<'a> App<'a> {
     fn change_cloud(&mut self) {
         let text = self.text();
         let account = &self.config.cloud;
-        let (label, now) = match CLOUD_ROWS[self.list.selected] {
+        let row = self.list.selected;
+        let now = match CLOUD_ROWS[row] {
             CloudRow::Enabled => {
                 let on = !account.enabled;
                 if on && !account.is_complete() {
@@ -772,16 +970,70 @@ impl<'a> App<'a> {
                 }
                 return;
             }
-            CloudRow::Server => (text.cloud_server, account.server.clone()),
-            CloudRow::User => (text.cloud_user, account.user.clone()),
-            CloudRow::Token => (text.cloud_token, account.token.clone()),
+            CloudRow::Server => &account.server,
+            CloudRow::User => &account.user,
+            CloudRow::Token => &account.token,
         };
+        let typing = Typing::new(self.canvas, Typed::Cloud(row), now);
         self.play(Sound::Open);
-        let Some(typed) = self.type_text(label, now) else {
+        self.show(View::Typing(typing));
+    }
+
+    fn type_with_buttons(&mut self, action: Action) {
+        let sound = match action {
+            Action::Go(_) => Sound::Move,
+            _ => Sound::Click,
+        };
+        self.change_typed(sound, |keyboard| match action {
+            Action::Go(Direction::PageUp) => keyboard.press(Key::Left),
+            Action::Go(Direction::PageDown) => keyboard.press(Key::Right),
+            Action::Go(direction) => keyboard.step(direction),
+            Action::Confirm => keyboard.press(keyboard.key(keyboard.selected)),
+            Action::Y => keyboard.press(Key::Delete),
+            Action::Select => keyboard.press(Key::Shift),
+            _ => false,
+        });
+        match action {
+            Action::Back => self.stop_typing(false),
+            Action::X | Action::Quit => self.stop_typing(true),
+            _ => {}
+        }
+    }
+
+    /// `change` returns whether anything did.
+    fn change_typed(&mut self, sound: Sound, change: impl FnOnce(&mut Keyboard) -> bool) {
+        let View::Typing(typing) = &mut self.view else {
             return;
         };
+        if change(&mut typing.keyboard) {
+            typing.measure(self.canvas);
+            self.play(sound);
+        }
+    }
+
+    /// Puts the keyboard away, and keeps what was typed only if asked.
+    fn stop_typing(&mut self, keep: bool) {
+        let View::Typing(Typing { what, keyboard, .. }) = &self.view else {
+            return;
+        };
+        let (what, typed) = (*what, keyboard.text().trim().to_owned());
+        self.play(Sound::Close);
+        let row = match what {
+            Typed::Cloud(row) => row,
+            Typed::Slot { number, playing } => {
+                if keep {
+                    self.name_slot(number, &typed);
+                }
+                return self.show_slots(playing, keep.then_some(number));
+            }
+        };
+        self.show(View::Cloud);
+        self.select_at_once(row);
+        if !keep {
+            return;
+        }
         let account = &mut self.config.cloud;
-        match CLOUD_ROWS[self.list.selected] {
+        match CLOUD_ROWS[row] {
             CloudRow::Server => account.server = typed,
             CloudRow::User => account.user = typed,
             _ => account.token = typed,
@@ -822,31 +1074,35 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Asks for a line of text with the keyboard of the console. `None` if the user
-    /// changes their mind.
-    fn type_text(&self, label: &str, now: String) -> Option<String> {
-        let mut keyboard = SoftwareKeyboard::new(Kind::Qwerty, ButtonConfig::LeftRight);
-        keyboard.set_max_text_len(120);
-        keyboard.set_hint_text(Some(label));
-        keyboard.set_initial_text(Some(now.into()));
-        match keyboard.launch(self.apt, self.gfx) {
-            Ok((typed, Button::Right)) => Some(typed.trim().to_owned()),
-            _ => None,
+    /// Shares the saves of all the games. Without `asked`, only what matters is said.
+    fn sync_all(&mut self, asked: bool) {
+        if self.config.cloud.is_ready() && !self.library.games.is_empty() {
+            self.share(Share::All, asked);
         }
     }
 
-    /// Shares the saves of all the games. Without `asked`, only what matters is said.
-    fn sync_all(&mut self, asked: bool) {
-        if !self.config.cloud.is_ready() || self.library.games.is_empty() {
+    /// Shares the saves of the selected game, because the user has asked.
+    fn sync_game(&mut self) {
+        if self.selected_game().is_none() {
             return;
         }
-        let games = self.library.games.iter();
-        let items = games.flat_map(|g| cloud::items(g, &self.tweaks, &self.stats));
-        match self.sync(items.collect()) {
-            Ok(message) => {
-                let same = self.text().cloud_same;
+        let text = self.text();
+        if !self.has_slots() {
+            self.complain(text.sync_never.to_owned());
+        } else if !self.config.cloud.is_complete() {
+            self.complain(text.cloud_missing.to_owned());
+        } else {
+            self.share(Share::Game, true);
+        }
+    }
+
+    fn share(&mut self, what: Share, asked: bool) {
+        // Not over a problem that is already there.
+        match self.sync(what) {
+            Ok(report) => {
+                let message = self.summary(&report);
                 if asked || message.is_some() {
-                    // Not over a problem that is already there.
+                    let same = self.text().cloud_same;
                     let message = message.unwrap_or_else(|| same.to_owned());
                     self.play(Sound::Ready);
                     self.message.get_or_insert(message);
@@ -859,17 +1115,58 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Shares some saves, and tells what has changed or what went wrong.
-    fn sync(&mut self, items: Vec<Item>) -> Result<Option<String>, String> {
+    /// Shares something small that the user has just changed. If that is not possible now,
+    /// it will be the next time.
+    fn share_quietly(&mut self, what: Share) {
+        if self.config.cloud.is_ready() && !self.cloud_down {
+            let _ = self.sync(what);
+            // Whoever asks for more has to hear about the problem.
+            self.cloud_down = false;
+        }
+    }
+
+    /// Makes saves the same here and on the server.
+    fn sync(&mut self, what: Share) -> Result<Report, String> {
         let text = self.text();
         self.show_work(text.cloud_working, 0.0);
-        let result = self.exchange(items);
+        let result = self.online(|app, client, local| {
+            // Only one of these borrows it at a time.
+            let app = RefCell::new(app);
+            let mut drawn: Option<Instant> = None;
+            let items = |state: &State, names: &Names| app.borrow().items(what, state, names);
+            Ok(sync::sync(client, local, items, |done, total| {
+                if drawn.is_none_or(|d| d.elapsed() > Duration::from_millis(40)) {
+                    let part = done as f32 / total.max(1) as f32;
+                    app.borrow_mut().show_work(text.cloud_working, part);
+                    drawn = Some(Instant::now());
+                }
+                !system::wants_to_stop()
+            }))
+        });
         self.working = None;
+        let result = result.and_then(|report| {
+            self.follow(&report);
+            if let Some(error) = &report.error {
+                return Err(self.explain(error));
+            }
+            if let Some((path, error)) = report.failed.first() {
+                let name = path.file_name().unwrap_or_default();
+                return Err(format!("{}: {error}", name.to_string_lossy()));
+            }
+            if report.stopped {
+                return Err(text.cloud_stopped.to_owned());
+            }
+            Ok(report)
+        });
         self.cloud_down = result.is_err();
         result.map_err(|problem| fill(text.cloud_failed, problem))
     }
 
-    fn exchange(&mut self, items: Vec<Item>) -> Result<Option<String>, String> {
+    /// Does something with the server.
+    fn online<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self, &Online, Local) -> Result<T, Error>,
+    ) -> Result<T, String> {
         let text = self.text();
         // Nothing else tells quickly that there is no connection.
         let status = Ac::new().and_then(|ac| ac.wifi_status());
@@ -877,90 +1174,219 @@ impl<'a> App<'a> {
             return Err(text.cloud_offline.to_owned());
         }
         let _soc = Soc::new().map_err(|e| fill(text.cloud_unreachable, e))?;
-        let awake = system::Awake::new();
-        let client = Client::new(&self.config.cloud, Http::new(net::open));
-        let file = cloud_file(&self.root);
-        let before: State = store::load(&file);
-        let mut state = before.clone();
-        let mut drawn: Option<Instant> = None;
-        let report = sync::sync(&client, &mut state, items, |done, total| {
-            if drawn.is_none_or(|d| d.elapsed() > Duration::from_millis(40)) {
-                let part = done as f32 / total.max(1) as f32;
-                self.show_work(text.cloud_working, part);
-                drawn = Some(Instant::now());
-            }
-            !system::wants_to_stop()
-        });
+        let _awake = system::Awake::new();
+        let client = Client::new(&self.config.cloud, Http::new(net::open as _));
+        let copies = copies_folder(&self.root);
+        let mut shared = std::mem::take(&mut self.shared);
+        let local = Local {
+            state: &mut shared.state,
+            names: &mut shared.names,
+            copies: &copies,
+        };
+        let result = work(self, &client, local);
+        self.shared = shared;
         // Without it, the next time there only is more to compare.
-        if state != before {
-            let _ = store::save(&file, &state);
-        }
-        drop(awake);
+        let _ = self.shared.save(&self.root);
+        result.map_err(|error| self.explain(&error))
+    }
 
+    fn explain(&self, error: &Error) -> String {
+        let text = self.text();
+        // The address may be the problem.
+        let unreachable = |problem: &dyn Display| {
+            let url = self.config.cloud.url();
+            let address = url.strip_prefix("http://").unwrap_or(&url);
+            fill(text.cloud_unreachable, format!("{address}: {problem}"))
+        };
+        match error {
+            Error::Unreachable(error) => unreachable(error),
+            Error::Failed(status) => unreachable(status),
+            Error::Full => text.cloud_full.to_owned(),
+            Error::Denied => text.cloud_denied.to_owned(),
+            Error::Untrusted => text.cloud_untrusted.to_owned(),
+            Error::OldServer => text.cloud_old_server.to_owned(),
+            Error::OldClient => text.cloud_old_app.to_owned(),
+            Error::File(error) => error.to_string(),
+        }
+    }
+
+    fn items(&self, what: Share, state: &State, names: &Names) -> Vec<Item> {
+        let known = Slots {
+            names,
+            state,
+            stats: &self.stats,
+        };
+        let of = |game| cloud::items(known, game, &self.tweaks);
+        let selected = self.library.games.get(self.games.selected);
+        match (what, selected) {
+            (Share::All, _) => self.library.games.iter().flat_map(of).collect(),
+            (Share::Game, Some(game)) => of(game),
+            (Share::Slot(number), Some(game)) => {
+                let key = slots::key(&shared_key(game), number);
+                of(game).into_iter().filter(|i| i.key == key).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Takes note of the saves that have changed here.
+    fn follow(&mut self, report: &Report) {
         for game in &mut self.library.games {
             let folder = game.path.parent();
             let near = |save: &PathBuf| {
                 save.file_stem() == game.path.file_stem()
                     && (save.parent() == folder || save.parent().and_then(Path::parent) == folder)
             };
-            if report.downloaded.iter().any(near) {
+            let changed = report.downloaded.iter().chain(&report.removed);
+            if changed.into_iter().any(near) {
                 game.refresh_saves();
             }
+            // Deleted on another device, so the first one is in use again.
+            let mut tweaks = self.tweaks.get(&game.key());
+            let slot = tweaks.slot_file(&game.path);
+            if slot.is_some_and(|file| report.removed.contains(&file)) {
+                tweaks.save_slot = 0;
+                self.tweaks.set(game.key(), tweaks);
+            }
         }
-        if let Some(error) = &report.error {
-            return Err(match error {
-                // Not a reason to stop a game from starting.
-                Error::Full => return Ok(Some(text.cloud_full.to_owned())),
-                Error::Unreachable(error) => fill(text.cloud_unreachable, error),
-                Error::Failed(status) => fill(text.cloud_unreachable, status),
-                Error::Denied => text.cloud_denied.to_owned(),
-                Error::Untrusted => text.cloud_untrusted.to_owned(),
-            });
+        if !report.removed.is_empty() {
+            self.save_tweaks();
         }
-        if let Some((path, error)) = report.failed.first() {
-            let name = path.file_name().unwrap_or_default();
-            return Err(format!("{}: {error}", name.to_string_lossy()));
-        }
-        if report.stopped {
-            return Err(text.cloud_stopped.to_owned());
-        }
-        let (sent, received) = (report.uploaded, report.downloaded.len());
+    }
+
+    /// What has changed, if anything has.
+    fn summary(&self, report: &Report) -> Option<String> {
+        let text = self.text();
+        let (sent, received) = (report.sent(), report.received());
         if sent + received == 0 {
-            return Ok(None);
+            return None;
         }
         let mut message = fill(&fill(text.cloud_done, sent), received);
         if !report.replaced.is_empty() {
             let kept = fill(text.cloud_replaced, report.replaced.len());
             message = format!("{message} {kept}");
         }
-        Ok(Some(message))
+        Some(message)
     }
 
-    /// Gets the last save of the selected game before it starts. Returns false if
-    /// that fails, once: the user may then start it all the same.
-    fn sync_selected(&mut self) -> bool {
-        let Some(game) = self.library.games.get(self.games.selected) else {
-            return true;
-        };
-        if !self.config.cloud.is_ready() || self.cloud_down {
-            return true;
-        }
-        let items = cloud::items(game, &self.tweaks, &self.stats);
-        if items.is_empty() {
-            return true;
-        }
-        if let Err(problem) = self.sync(items) {
-            let anyway = self.text().cloud_anyway;
-            self.complain(format!("{problem} {anyway}"));
-            return false;
-        }
-        true
+    fn selected_game(&self) -> Option<&Game> {
+        self.library.games.get(self.games.selected)
     }
 
     /// The settings of the selected game.
     fn selected_tweaks(&self) -> Tweaks {
-        let game = self.library.games.get(self.games.selected);
+        let game = self.selected_game();
         game.map(|g| self.tweaks.get(&g.key())).unwrap_or_default()
+    }
+
+    /// Whether the selected game has saves that can be chosen and shared.
+    fn has_slots(&self) -> bool {
+        self.selected_game()
+            .is_some_and(|g| g.info.is_game() && !bootstrap::is_dsiware(&g.path).unwrap_or(false))
+    }
+
+    /// The saves of the selected game, from the one in slot `at` or from the one in use.
+    fn show_slots(&mut self, playing: bool, at: Option<u8>) {
+        let chosen = self.selected_tweaks().save_slot;
+        let slots = match self.selected_game() {
+            Some(game) => self.shared.slots(game, chosen, &self.stats),
+            None => return,
+        };
+        let at = at.unwrap_or(chosen);
+        let at = slots.iter().position(|s| s.number == at).unwrap_or(0);
+        self.show(View::Slots(SlotList {
+            free: slots::free(&slots),
+            slots,
+            playing,
+        }));
+        self.select_at_once(at);
+    }
+
+    fn choose_slot(&mut self) -> Flow {
+        let View::Slots(list) = &self.view else {
+            return Flow::Stay;
+        };
+        let playing = list.playing;
+        let Some(slot) = list.slots.get(self.list.selected) else {
+            if let Some(free) = list.free {
+                self.type_name(free, playing, "");
+            }
+            return Flow::Stay;
+        };
+        let number = slot.number;
+        self.edit_tweaks(|tweaks| tweaks.save_slot = number);
+        if playing {
+            self.show(View::Games);
+            return self.compare_and_start();
+        }
+        self.play(Sound::Click);
+        Flow::Stay
+    }
+
+    fn type_name(&mut self, number: u8, playing: bool, name: &str) {
+        let what = Typed::Slot { number, playing };
+        let typing = Typing::new(self.canvas, what, name);
+        self.play(Sound::Open);
+        self.show(View::Typing(typing));
+    }
+
+    /// Gives a slot its name. A new one also becomes the one in use, or it would be gone
+    /// without a name.
+    fn name_slot(&mut self, number: u8, name: &str) {
+        let chosen = self.selected_tweaks().save_slot;
+        let Some(game) = self.selected_game() else {
+            return;
+        };
+        let slots = self.shared.slots(game, chosen, &self.stats);
+        let key = slots::key(&shared_key(game), number);
+        self.shared.names.set(&key, name);
+        if let Err(error) = self.shared.save(&self.root) {
+            self.complain(fill(self.text().not_saved, error));
+        }
+        match slots.iter().find(|s| s.number == number) {
+            None => self.edit_tweaks(|tweaks| tweaks.save_slot = number),
+            Some(slot) if slot.there.is_some() => self.share_quietly(Share::Names),
+            Some(_) => {}
+        }
+    }
+
+    /// Deletes the selected slot, after the user has confirmed.
+    fn delete_slot(&mut self) {
+        let View::Slots(list) = &self.view else {
+            return;
+        };
+        let playing = list.playing;
+        let Some(slot) = list.slots.get(self.list.selected).cloned() else {
+            return;
+        };
+        let Shared { names, state, .. } = &mut self.shared;
+        let result = slots::delete(&slot, names, state).map(|_| ());
+        let result = result.and_then(|()| self.shared.save(&self.root));
+        if let Err(error) = result {
+            self.complain(fill(self.text().slot_delete_failed, error));
+        } else {
+            self.play(Sound::Close);
+        }
+        if let Some(game) = self.library.games.get_mut(self.games.selected) {
+            game.refresh_saves();
+        }
+        if self.selected_tweaks().save_slot == slot.number {
+            self.edit_tweaks(|tweaks| tweaks.save_slot = 0);
+        }
+        if slot.there.is_some() {
+            self.share_quietly(Share::Slot(slot.number));
+        }
+        self.show_slots(playing, None);
+    }
+
+    /// What the user calls a slot.
+    fn slot_name(&self, number: u8, name: Option<&str>) -> String {
+        let text = self.text();
+        match (name, number) {
+            (Some(name), _) => name.to_owned(),
+            (None, 0) => text.slot_main.to_owned(),
+            (None, _) => fill(text.slot_number, number),
+        }
     }
 
     fn open_tweaks(&mut self) {
@@ -992,19 +1418,26 @@ impl<'a> App<'a> {
         self.list.scroll = self.list.target;
     }
 
-    fn open_cheats(&mut self) {
+    /// See [`CheatList::direct`].
+    fn open_cheats(&mut self, direct: bool) {
         let text = self.text();
         let Some(game) = self.library.games.get(self.games.selected) else {
             return;
         };
+        if !game.info.is_game() {
+            return self.complain(text.tweaks_homebrew.to_owned());
+        }
         let Some(database) = cheats::database(&self.root) else {
             return self.complain(text.cheats_missing.to_owned());
         };
         match Cheats::load(&database, &game.path) {
             Ok(Some(cheats)) if !cheats.entries.is_empty() => {
                 self.play(Sound::Open);
-                let folder = None;
-                self.show(View::Cheats(CheatList { cheats, folder }));
+                self.show(View::Cheats(CheatList {
+                    cheats,
+                    folder: None,
+                    direct,
+                }));
             }
             Ok(_) => self.complain(text.cheats_none.to_owned()),
             Err(error) => self.complain(fill(text.cheats_failed, error)),
@@ -1041,7 +1474,12 @@ impl<'a> App<'a> {
                 self.play(Sound::Open);
                 return self.show(View::Keys);
             }
-            Row::Cheats => return self.open_cheats(),
+            Row::Cheats => return self.open_cheats(false),
+            Row::SaveSlot => {
+                self.play(Sound::Open);
+                return self.show_slots(false, None);
+            }
+            Row::Sync => return self.sync_game(),
             _ => {}
         }
         self.play(Sound::Click);
@@ -1060,17 +1498,23 @@ impl<'a> App<'a> {
         let mut tweaks = self.tweaks.get(&key);
         edit(&mut tweaks);
         self.tweaks.set(key, tweaks);
+        self.save_tweaks();
+    }
+
+    fn save_tweaks(&mut self) {
         if let Err(error) = self.tweaks.save(&self.root) {
             self.complain(fill(self.text().not_saved, error));
         }
     }
 
-    /// Deletes the selected game once that has been confirmed for long enough.
+    /// For what does not wait until the stylus or a button is lifted: the keyboard, and
+    /// deleting something once that has been confirmed for long enough.
     fn hold(&mut self, input: &mut Input) {
+        self.change_typed(Sound::Click, |k| k.touch(input.stylus_held()));
         let Some(held) = self.deleting else {
             return;
         };
-        let on_delete = |(x, y)| y >= DELETE_HINTS && x >= self.delete_hold_left();
+        let on_delete = |(x, y)| y >= DIALOG_HINTS && x >= self.delete_hold_left();
         if !input.x_held() && !input.stylus_held().is_some_and(on_delete) {
             self.deleting = Some(0);
             return;
@@ -1082,6 +1526,9 @@ impl<'a> App<'a> {
         self.deleting = None;
         // Lifting it must not select what is behind the window.
         input.forget_stylus();
+        if matches!(self.view, View::Slots(_)) {
+            return self.delete_slot();
+        }
         let selected = self.games.selected;
         if let Err(error) = self.library.delete(selected) {
             return self.complain(fill(self.text().delete_failed, error));
@@ -1094,10 +1541,91 @@ impl<'a> App<'a> {
         games.target = games.target.min(GAMES.max_scroll(left));
     }
 
-    fn launch(&mut self) -> Flow {
-        if !self.sync_selected() {
-            return Flow::Stay;
+    /// Starts the selected game, unless there is something to ask before. With `choosing`,
+    /// that is the slot even if only one is in use.
+    fn launch(&mut self, choosing: bool) -> Flow {
+        if let Some(game) = self.selected_game().filter(|_| self.has_slots()) {
+            let chosen = self.selected_tweaks().save_slot;
+            let slots = self.shared.slots(game, chosen, &self.stats);
+            if choosing || slots::is_choice(&slots, chosen) {
+                self.play(Sound::Open);
+                self.show_slots(true, None);
+                return Flow::Stay;
+            }
         }
+        self.compare_and_start()
+    }
+
+    /// Asks what to do if the save in use is another on the server.
+    fn compare_and_start(&mut self) -> Flow {
+        match self.difference() {
+            Ok(None) => return self.start_game(),
+            Ok(difference) => {
+                self.play(Sound::Open);
+                self.asking_sync = difference;
+            }
+            Err(problem) => self.complain_once(&problem),
+        }
+        Flow::Stay
+    }
+
+    /// The user may start the game all the same, by trying again.
+    fn complain_once(&mut self, problem: &str) {
+        self.complain(format!("{problem} {}", self.text().cloud_anyway));
+    }
+
+    fn difference(&mut self) -> Result<Option<Difference>, String> {
+        if !self.config.cloud.is_ready() || self.cloud_down || !self.has_slots() {
+            return Ok(None);
+        }
+        let slot = Share::Slot(self.selected_tweaks().save_slot);
+        let items = self.items(slot, &self.shared.state, &self.shared.names);
+        let Some(item) = items.first() else {
+            return Ok(None);
+        };
+        let text = self.text();
+        self.show_work(text.checking, 0.0);
+        let result = self.online(|_, client, local| sync::compare(client, local, item));
+        self.working = None;
+        self.cloud_down = result.is_err();
+        result.map_err(|problem| fill(text.cloud_failed, problem))
+    }
+
+    fn answer_sync(&mut self, action: Action) -> Flow {
+        let action = match action {
+            Action::Tap(x, y) if y >= HINTS_TOP => tapped(&self.hints(), x),
+            action => Some(action),
+        };
+        match action {
+            Some(Action::Confirm) => {
+                self.asking_sync = None;
+                return self.sync_and_start();
+            }
+            Some(Action::X) => {
+                self.asking_sync = None;
+                return self.start_game();
+            }
+            Some(Action::Back | Action::Select | Action::Quit) => {
+                self.asking_sync = None;
+                self.play(Sound::Close);
+            }
+            _ => {}
+        }
+        Flow::Stay
+    }
+
+    fn sync_and_start(&mut self) -> Flow {
+        let slot = self.selected_tweaks().save_slot;
+        match self.sync(Share::Slot(slot)) {
+            Ok(report) if report.removed.is_empty() => return self.start_game(),
+            // The user should know which save the game begins with.
+            Ok(_) => self.complain(self.text().slot_gone.to_owned()),
+            Err(problem) => self.complain_once(&problem),
+        }
+        Flow::Stay
+    }
+
+    fn start_game(&mut self) -> Flow {
         let selected = self.games.selected;
         let Some(game) = self.library.games.get(selected) else {
             return Flow::Stay;
@@ -1121,9 +1649,9 @@ impl<'a> App<'a> {
             }
         }
         // How long it is played is unknown: the launcher will not be running.
-        let now = unix_seconds(SystemTime::now());
-        let key = self.library.games[selected].key();
-        self.stats.record(&key, now, Duration::ZERO);
+        let slot = self.selected_tweaks().save_slot;
+        let game = &self.library.games[selected];
+        slots::record(&mut self.stats, game, slot, now(), Duration::ZERO);
         // Not worth stopping the game for.
         let _ = store::save(&stats_file(&self.root), &self.stats);
         self.play(Sound::Play);
@@ -1224,8 +1752,8 @@ impl<'a> App<'a> {
     /// Whether a save has to be created that is so large that the screen stops.
     fn starts_slowly(&self, game: &Game) -> bool {
         const LARGE: u64 = 1024 * 1024;
-        let usual = self.tweaks.get(&game.key()).save_slot == 0;
-        let has_save = usual && game.save.as_ref().is_some_and(|s| s.size >= LARGE);
+        let save = bootstrap::save_file(&game.path, &self.tweaks.get(&game.key()));
+        let has_save = fs::metadata(save).is_ok_and(|s| s.len() >= LARGE);
         !has_save && self.compat(game).is_ok_and(|c| c.save_len >= Some(LARGE))
     }
 
@@ -1240,7 +1768,8 @@ impl<'a> App<'a> {
         self.asking_install = false;
         self.working = None;
         match result {
-            Ok(()) => self.launch(),
+            // Everything else has been asked before.
+            Ok(()) => self.start_game(),
             Err(problem) => {
                 self.complain(problem);
                 Flow::Stay
@@ -1279,6 +1808,10 @@ impl<'a> App<'a> {
 
     fn animate(&mut self) {
         self.scan();
+        if self.battery_read.elapsed() > BATTERY_PACE {
+            self.battery = Battery::read();
+            self.battery_read = Instant::now();
+        }
         let (grid, len) = self.cells();
         self.place().animate(grid, len);
         for index in GAMES.visible(self.library.games.len(), self.games.scroll, HINTS_TOP) {
@@ -1367,7 +1900,13 @@ impl<'a> App<'a> {
             View::Tweaks(_) => text.tweaks,
             View::Keys => text.buttons,
             View::Cheats(_) => text.cheats,
-            View::Cloud | View::Scan(_) => text.cloud,
+            View::Slots(list) if list.playing => text.slot_ask,
+            View::Slots(_) => text.slots,
+            View::Typing(Typing {
+                what: Typed::Slot { .. },
+                ..
+            }) => text.slots,
+            View::Cloud | View::Scan(_) | View::Typing(_) => text.cloud,
             View::Folders(_) => text.choose_folder,
         };
         self.draw_header(title);
@@ -1383,6 +1922,22 @@ impl<'a> App<'a> {
                 let color = if browser.roms > 0 { GOOD } else { MUTED };
                 y = self.paragraph(Font::Body, x + 22.0, y, width, 1, color, &roms) + 10.0;
                 self.paragraph(Font::Body, x + 22.0, y, width, 3, MUTED, text.folder_help);
+            }
+            View::Typing(typing) => {
+                let (x, y) = (x + 22.0, y + 22.0);
+                let label = self.label(typing);
+                self.canvas
+                    .text(Font::Title, x, y, TEXT, Align::Left, label);
+                for (i, line) in typing.lines.iter().take(6).enumerate() {
+                    let y = y + 32.0 + i as f32 * Font::Body.line();
+                    self.canvas.text(Font::Body, x, y, PEACH, Align::Left, line);
+                }
+            }
+            View::Slots(list) => {
+                if let Some(game) = self.selected_game() {
+                    self.draw_cover(game, x, y);
+                    self.draw_slot(game, list.slots.get(self.list.selected), x, y);
+                }
             }
             // The settings do not hide the game: it is still there behind them.
             _ => match self.library.games.get(self.games.selected) {
@@ -1401,30 +1956,89 @@ impl<'a> App<'a> {
                 }
             },
         }
-        if matches!(self.view, View::Games) && !self.library.games.is_empty() {
+        let has_games = matches!(self.view, View::Games) && !self.library.games.is_empty();
+        if has_games {
+            let light = if self.has_more() { LIT } else { KEY_COLOR };
+            let left = (Screen::Top.width() - self.hint_width("L", text.more)) / 2.0;
+            self.draw_hint_in(light, "L", text.more, left, HEADER_MIDDLE);
+        }
+        if self.has_more() {
+            for (hint, left, _) in self.spread(self.moves(), 8.0, 392.0) {
+                self.draw_hint_in(LIT, hint.key, hint.label, left, FOOTER_MIDDLE);
+            }
+            return;
+        }
+        if has_games {
             let count = format!("{} / {}", self.games.selected + 1, self.library.games.len());
+            let (middle, center) = (FOOTER_MIDDLE, Align::Center);
             self.canvas
-                .text(Font::Small, 200.0, 220.0, MUTED, Align::Center, &count);
-            self.draw_hint("B", text.tweaks, 18.0, 219.0);
+                .label(Font::Small, 200.0, middle, MUTED, center, &count);
+            self.draw_hint("B", text.tweaks, 18.0, middle);
+        }
+        let deletes = match &self.view {
+            View::Games => !self.library.games.is_empty(),
+            View::Slots(list) => {
+                let slot = list.slots.get(self.list.selected);
+                slot.is_some_and(can_delete)
+            }
+            _ => false,
+        };
+        if deletes {
             let left = 382.0 - self.hint_width("SELECT", text.delete);
-            self.draw_hint("SELECT", text.delete, left, 219.0);
+            self.draw_hint("SELECT", text.delete, left, FOOTER_MIDDLE);
         }
     }
 
     fn draw_header(&self, title: &str) {
-        self.canvas
-            .stencil(&self.art.dot, 18.0, 17.0, (8.0, 8.0), [PEACH, ROSE]);
-        self.canvas
-            .text(Font::Body, 32.0, 12.0, TEXT, Align::Left, title);
-        // The clock of the console already is in local time.
-        let minutes = unix_seconds(SystemTime::now()) / 60;
+        let middle = HEADER_MIDDLE;
+        self.draw_dot(18.0, middle, [PEACH, ROSE]);
+        let write = |x, align, text: &str| {
+            self.canvas.label(Font::Body, x, middle, TEXT, align, text);
+        };
+        write(32.0, Align::Left, title);
+        let mut right = 382.0;
+        if let Some(battery) = self.battery {
+            self.draw_battery(battery, right - BATTERY.0, middle);
+            right -= BATTERY.0 + 5.0;
+            let percent = format!("{}%", battery.percent);
+            write(right, Align::Right, &percent);
+            right -= self.canvas.width(Font::Body, &percent).ceil() + 14.0;
+        }
+        let minutes = now() / 60;
         let clock = format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60);
-        self.canvas
-            .text(Font::Body, 382.0, 12.0, TEXT, Align::Right, &clock);
+        write(right, Align::Right, &clock);
     }
 
-    fn draw_game(&self, game: &Game, x: f32, y: f32) {
-        let text = self.text();
+    /// Lightning while it is charging.
+    fn draw_battery(&self, battery: Battery, x: f32, middle: f32) {
+        if battery.is_charging {
+            let side = SYMBOL as f32;
+            let (x, y) = (x + (BATTERY.0 - side) / 2.0, middle - side / 2.0);
+            let size = (side, side);
+            let (x, y) = (x.round(), y.round());
+            return self
+                .canvas
+                .stencil(&self.art.bolt, x, y, size, [WARN, PEACH]);
+        }
+        let y = (middle - BATTERY.1 / 2.0).round();
+        self.canvas
+            .stencil(&self.art.battery, x, y, BATTERY, [TEXT; 2]);
+        let color = if battery.percent <= 20 { WARN } else { GOOD };
+        // Something is always there, as long as the console is on.
+        let width = (CHARGE.0 * f32::from(battery.percent) / 100.0).max(1.0);
+        let (x, y) = (x + CHARGE_AT.0, y + CHARGE_AT.1);
+        self.canvas.rect(x, y, width.round(), CHARGE.1, [color; 4]);
+    }
+
+    /// A dot beside a text with the same middle.
+    fn draw_dot(&self, x: f32, middle: f32, colors: [Color; 2]) {
+        const SIDE: f32 = 8.0;
+        let y = (middle - SIDE / 2.0).round();
+        self.canvas
+            .stencil(&self.art.dot, x, y, (SIDE, SIDE), colors);
+    }
+
+    fn draw_cover(&self, game: &Game, x: f32, y: f32) {
         let key = game.key();
         let center = (x + 20.0 + COVER / 2.0, y + PANEL.1 / 2.0);
         let cover = self.cover.as_ref().filter(|c| c.game == key);
@@ -1437,10 +2051,19 @@ impl<'a> App<'a> {
             self.art
                 .icon(self.canvas, &key, (center.0, center.1 + bob), 96.0, 1.0);
         }
+    }
 
-        let language = self.language();
+    /// The left side and the width of what is beside the cover.
+    fn beside_cover(x: f32) -> (f32, f32) {
         let left = x + COVER + 40.0;
-        let width = x + PANEL.0 - 16.0 - left;
+        (left, x + PANEL.0 - 16.0 - left)
+    }
+
+    fn draw_game(&self, game: &Game, x: f32, y: f32) {
+        self.draw_cover(game, x, y);
+        let text = self.text();
+        let language = self.language();
+        let (left, width) = Self::beside_cover(x);
         let title = game.title(language);
         let publisher = game.info.publisher(language).unwrap_or_default();
         // Long titles get smaller letters rather than being cut.
@@ -1450,10 +2073,20 @@ impl<'a> App<'a> {
         } else {
             Font::Title
         };
-        let height = self.lines(font, &title, width, 3).len() as f32 * font.line() + 66.0;
-        let mut y = y + ((PANEL.1 - height) / 2.0).max(12.0);
-        y = self.paragraph(font, left, y, width, 3, TEXT, &title) + 3.0;
-        y = self.paragraph(Font::Body, left, y, width, 1, MUTED, &publisher) + 9.0;
+        let titles = self.lines(font, &title, width, 3).len() as f32 * font.line() + 3.0;
+        let publishers = if publisher.is_empty() {
+            0.0
+        } else {
+            Font::Body.line()
+        };
+        let height = titles + publishers + 9.0 + 2.0 * Font::Small.line() + 4.0;
+        let top = y + ((PANEL.1 - height) / 2.0).max(12.0);
+        self.paragraph(font, left, top, width, 3, TEXT, &title);
+        let mut y = top + titles;
+        if !publisher.is_empty() {
+            self.paragraph(Font::Body, left, y, width, 1, MUTED, &publisher);
+        }
+        y += publishers + 9.0;
         let facts = format!(
             "{} · {} MB",
             game.info.game_code,
@@ -1464,10 +2097,63 @@ impl<'a> App<'a> {
             Some(_) => (GOOD, text.save_yes),
             None => (MUTED, text.save_no),
         };
+        self.draw_state(left, y, color, save);
+    }
+
+    /// Something short with a dot in its color.
+    fn draw_state(&self, x: f32, y: f32, color: Color, text: &str) {
+        self.draw_dot(x, y + Font::Small.middle(), [color; 2]);
         self.canvas
-            .stencil(&self.art.dot, left, y + 3.0, (8.0, 8.0), [color; 2]);
-        self.canvas
-            .text(Font::Small, left + 13.0, y, color, Align::Left, save);
+            .text(Font::Small, x + 13.0, y, color, Align::Left, text);
+    }
+
+    /// What is in a slot, or what a new one is for.
+    fn draw_slot(&self, game: &Game, slot: Option<&Slot>, x: f32, y: f32) {
+        let text = self.text();
+        let (left, width) = Self::beside_cover(x);
+        let name = match slot {
+            Some(slot) => self.slot_name(slot.number, slot.name.as_deref()),
+            None => text.slot_new.to_owned(),
+        };
+        let mut lines = Vec::new();
+        match slot {
+            None => lines.push((MUTED, text.slot_new_help.to_owned())),
+            Some(slot) => {
+                lines.push((TEXT, fill(text.here, self.date(slot.here))));
+                if slot.there.is_some() || self.config.cloud.is_ready() {
+                    lines.push((TEXT, fill(text.there, self.date(slot.there))));
+                }
+            }
+        }
+        let shared = slot.is_some_and(|s| s.is_shared);
+        let small = |line: &str| self.lines(Font::Small, line, width, 5).len() as f32;
+        let height = Font::Small.line()
+            + self.lines(Font::Title, &name, width, 2).len() as f32 * Font::Title.line()
+            + 6.0
+            + lines.iter().map(|(_, l)| small(l)).sum::<f32>() * Font::Small.line()
+            + if shared {
+                6.0 + Font::Small.line()
+            } else {
+                0.0
+            };
+        let mut y = y + ((PANEL.1 - height) / 2.0).round();
+        let title = game.title(self.language());
+        y = self.paragraph(Font::Small, left, y, width, 1, MUTED, &title);
+        y = self.paragraph(Font::Title, left, y, width, 2, TEXT, &name) + 6.0;
+        for (color, line) in &lines {
+            y = self.paragraph(Font::Small, left, y, width, 5, *color, line);
+        }
+        if shared {
+            self.draw_state(left, y + 6.0, GOOD, text.slot_shared);
+        }
+    }
+
+    /// When a save was made, if there is one.
+    fn date(&self, seconds: Option<u64>) -> String {
+        match seconds {
+            Some(seconds) => text::date(self.language(), seconds, now()),
+            None => self.text().nothing.to_owned(),
+        }
     }
 
     fn draw_bottom(&self) {
@@ -1477,59 +2163,108 @@ impl<'a> App<'a> {
             View::Tweaks(rows) => self.draw_tweaks(rows),
             View::Keys => self.draw_keys(),
             View::Cheats(list) => self.draw_cheats(list),
+            View::Slots(list) => self.draw_slots(list),
             View::Cloud => self.draw_cloud(),
             View::Scan(scan) => self.draw_scan(scan),
+            View::Typing(typing) => self.draw_typing(typing),
             View::Folders(browser) => self.draw_folders(browser),
         }
         self.draw_hints();
         if let Some(held) = self.deleting {
             self.draw_deletion(held);
         }
+        if let Some(difference) = &self.asking_sync {
+            self.draw_difference(difference);
+        }
         if self.asking_install || self.working.is_some() {
             self.draw_work();
         }
         if let Some(message) = &self.message {
-            let shade = Color::rgba(6, 14, 18, 170);
-            self.canvas.rect(0.0, 0.0, 320.0, HEIGHT, [shade; 4]);
-            let (x, y) = (16.0, 40.0);
-            self.art.dialog.draw(self.canvas, x, y);
-            self.canvas
-                .stencil(&self.art.dot, x + 18.0, y + 23.0, (8.0, 8.0), [WARN; 2]);
-            self.paragraph(
-                Font::Body,
-                x + 36.0,
-                y + 18.0,
-                DIALOG.0 - 54.0,
-                5,
-                TEXT,
-                message,
-            );
+            let (x, y) = self.draw_dialog();
+            self.draw_warning(x, y);
+            let (left, width) = (x + 36.0, DIALOG.0 - 54.0);
+            // Long ones get smaller letters rather than being cut.
+            let is_long = self.lines(Font::Body, message, width, 7).len() > 6;
+            let font = if is_long { Font::Small } else { Font::Body };
+            self.paragraph(font, left, y + 14.0, width, 8, TEXT, message);
             let width = self.hint_width("A", self.text().close);
-            let (x, y) = (160.0 - width / 2.0, y + DIALOG.1 - 28.0);
-            self.draw_hint("A", self.text().close, x, y);
+            let left = x + (DIALOG.0 - width) / 2.0;
+            self.draw_hint("A", self.text().close, left, DIALOG_MIDDLE);
         }
     }
 
-    /// Where the hint to delete begins, after the one to cancel.
+    /// An empty window over everything else, and where it is.
+    fn draw_dialog(&self) -> (f32, f32) {
+        let shade = Color::rgba(6, 14, 18, 170);
+        self.canvas.rect(0.0, 0.0, 320.0, HEIGHT, [shade; 4]);
+        let (x, y) = DIALOG_AT;
+        let dark = Color::rgba(16, 28, 38, 225);
+        self.canvas
+            .stencil(&self.art.shade, x, y, DIALOG, [dark; 2]);
+        self.art.dialog.draw(self.canvas, x, y);
+        (x, y)
+    }
+
+    /// Beside the first line of a window.
+    fn draw_warning(&self, x: f32, y: f32) {
+        self.draw_dot(x + 18.0, y + 14.0 + Font::Body.middle(), [WARN; 2]);
+    }
+
+    /// Asks whether to share the save before the game starts.
+    fn draw_difference(&self, difference: &Difference) {
+        let text = self.text();
+        let (x, y) = self.draw_dialog();
+        self.draw_warning(x, y);
+        let (left, width) = (x + 36.0, DIALOG.0 - 54.0);
+        let mut y = y + 14.0;
+        y = self.paragraph(Font::Body, left, y, width, 2, WARN, text.sync_ask) + 6.0;
+        // The one that stays is green.
+        let sides = [
+            (text.here, difference.here, difference.is_newer_here),
+            (text.there, difference.there, !difference.is_newer_here),
+        ];
+        for (label, date, stays) in sides {
+            let color = if stays { GOOD } else { TEXT };
+            let line = fill(label, self.date(date));
+            y = self.paragraph(Font::Small, left, y, width, 1, color, &line);
+        }
+        let what = match difference {
+            Difference {
+                is_newer_here: false,
+                there: None,
+                ..
+            } => text.sync_gone,
+            Difference {
+                is_conflict: true, ..
+            } => text.sync_both,
+            Difference {
+                is_newer_here: true,
+                ..
+            } => text.sync_sends,
+            _ => text.sync_replaces,
+        };
+        self.paragraph(Font::Small, left, y + 6.0, width, 4, MUTED, what);
+        // These are for the window.
+        self.draw_hints();
+    }
+
+    /// Where the hint to install begins, after the one to cancel.
     fn install_left(&self) -> f32 {
         304.0 - 16.0 - self.hint_width("X", self.text().install)
     }
 
     fn draw_work(&self) {
         let text = self.text();
-        let shade = Color::rgba(6, 14, 18, 170);
-        self.canvas.rect(0.0, 0.0, 320.0, HEIGHT, [shade; 4]);
-        let (x, y) = (16.0, 40.0);
-        self.art.dialog.draw(self.canvas, x, y);
+        let (x, y) = self.draw_dialog();
         let (left, width) = (x + 18.0, DIALOG.0 - 36.0);
-        let top = y + 16.0;
+        let top = y + 14.0;
         match self.working {
             None => {
                 let line =
                     self.paragraph(Font::Body, left, top, width, 1, TEXT, text.install_ask) + 6.0;
                 self.paragraph(Font::Small, left, line, width, 4, MUTED, text.install_why);
-                self.draw_hint("B", text.cancel, x + 16.0, DELETE_HINTS + 4.0);
-                self.draw_hint("X", text.install, self.install_left(), DELETE_HINTS + 4.0);
+                self.draw_hint("B", text.cancel, x + 16.0, DIALOG_MIDDLE);
+                self.draw_hint("X", text.install, self.install_left(), DIALOG_MIDDLE);
             }
             Some((what, done)) => {
                 self.paragraph(Font::Body, left, top, width, 3, TEXT, what);
@@ -1541,7 +2276,7 @@ impl<'a> App<'a> {
     /// The bar in a window.
     fn draw_bar(&self, done: f32, color: Color) {
         let (width, height) = (DIALOG.0 - 36.0, 6.0);
-        let (x, y) = (16.0 + 18.0, 40.0 + DIALOG.1 - 38.0);
+        let (x, y) = (DIALOG_AT.0 + 18.0, DIALOG_AT.1 + DIALOG.1 - 38.0);
         let bar = |width, color| {
             self.canvas
                 .stencil(&self.art.bar, x, y, (width, height), [color; 2]);
@@ -1552,37 +2287,56 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Where the hint to delete begins, after the one to cancel.
     fn delete_hold_left(&self) -> f32 {
         304.0 - 16.0 - self.hint_width("X", self.text().delete_hold)
     }
 
+    /// Asks whether to delete the selected game, or the selected slot.
     fn draw_deletion(&self, held: u32) {
-        let Some(game) = self.library.games.get(self.games.selected) else {
+        let Some(game) = self.selected_game() else {
             return;
         };
         let text = self.text();
-        let shade = Color::rgba(6, 14, 18, 170);
-        self.canvas.rect(0.0, 0.0, 320.0, HEIGHT, [shade; 4]);
-        let (x, y) = (16.0, 40.0);
-        self.art.dialog.draw(self.canvas, x, y);
-        self.canvas
-            .stencil(&self.art.dot, x + 18.0, y + 19.0, (8.0, 8.0), [WARN; 2]);
+        let (ask, name, facts) = match &self.view {
+            View::Slots(list) => {
+                let Some(slot) = list.slots.get(self.list.selected) else {
+                    return;
+                };
+                let name = self.slot_name(slot.number, slot.name.as_deref());
+                let mut facts = Vec::new();
+                if slot.there.is_some() {
+                    facts.push((MUTED, text.slot_delete_all.to_owned()));
+                }
+                if slot.here.is_some() {
+                    facts.push((GOOD, text.slot_delete_keeps.to_owned()));
+                }
+                (text.slot_delete_ask, name, facts)
+            }
+            _ => {
+                let frees = fill(text.delete_frees, game.size.div_ceil(1 << 20));
+                let mut facts = vec![(MUTED, frees)];
+                if game.save.is_some() {
+                    facts.push((GOOD, text.delete_keeps.to_owned()));
+                }
+                (text.delete_ask, game.title(self.language()), facts)
+            }
+        };
+        let (x, y) = self.draw_dialog();
+        self.draw_warning(x, y);
         let (left, width) = (x + 36.0, DIALOG.0 - 54.0);
         let mut line = y + 14.0;
-        line = self.paragraph(Font::Body, left, line, width, 1, WARN, text.delete_ask) + 2.0;
-        let title = game.title(self.language());
-        line = self.paragraph(Font::Body, left, line, width, 2, TEXT, &title) + 4.0;
-        let frees = fill(text.delete_frees, game.size.div_ceil(1 << 20));
-        line = self.paragraph(Font::Small, left, line, width, 1, MUTED, &frees);
-        if game.save.is_some() {
-            self.paragraph(Font::Small, left, line, width, 1, GOOD, text.delete_keeps);
+        line = self.paragraph(Font::Body, left, line, width, 1, WARN, ask) + 2.0;
+        line = self.paragraph(Font::Body, left, line, width, 2, TEXT, &name) + 4.0;
+        for (color, fact) in &facts {
+            line = self.paragraph(Font::Small, left, line, width, 2, *color, fact);
         }
 
         // Fills up while it is held.
         self.draw_bar(held as f32 / DELETE_FRAMES as f32, WARN);
-        self.draw_hint("B", text.cancel, x + 16.0, DELETE_HINTS + 4.0);
+        self.draw_hint("B", text.cancel, x + 16.0, DIALOG_MIDDLE);
         let left = self.delete_hold_left();
-        self.draw_hint("X", text.delete_hold, left, DELETE_HINTS + 4.0);
+        self.draw_hint("X", text.delete_hold, left, DIALOG_MIDDLE);
     }
 
     fn draw_grid(&self) {
@@ -1687,6 +2441,86 @@ impl<'a> App<'a> {
         self.paragraph(Font::Small, left, y, width, 2, color, more);
     }
 
+    fn label(&self, typing: &Typing) -> &'static str {
+        let text = self.text();
+        match typing.what {
+            Typed::Slot { .. } => text.slot_name,
+            Typed::Cloud(row) => match CLOUD_ROWS[row] {
+                CloudRow::Server => text.cloud_server,
+                CloudRow::User => text.cloud_user,
+                _ => text.cloud_token,
+            },
+        }
+    }
+
+    fn draw_typing(&self, typing: &Typing) {
+        let (x, y) = LIST.position(0, 0.0);
+        self.art.row.draw(self.canvas, x, y);
+        let (left, middle) = (x + ROW_MARGIN, y + ROW_MIDDLE);
+        let write = |x, color, text: &str| {
+            self.canvas
+                .label(Font::Body, x, middle, color, Align::Left, text);
+        };
+        let [before, after] = &typing.near;
+        let caret = left + self.canvas.width(Font::Body, before).round();
+        write(left, TEXT, before);
+        write(caret, TEXT, after);
+        if typing.lines.iter().all(String::is_empty) {
+            write(left + 6.0, MUTED, self.label(typing));
+        }
+        if self.time() % 1.0 < 0.6 {
+            let height = 18.0;
+            let y = (middle - height / 2.0).round();
+            self.canvas.rect(caret, y, 2.0, height, [PEACH; 4]);
+        }
+
+        let keyboard = &typing.keyboard;
+        for index in 0..KEYBOARD_KEYS {
+            let (x, y, columns) = keyboard::position(index);
+            self.art.keys[columns - 1].0.draw(self.canvas, x, y);
+            let middle = (x + keyboard::width(columns) / 2.0).round();
+            self.draw_key(keyboard, keyboard.key(index), middle, y);
+        }
+        let (x, y, columns) = keyboard::position(keyboard.selected);
+        self.art.keys[columns - 1].1.draw(self.canvas, x, y);
+    }
+
+    /// What is written on a key. `x` is its middle, and `y` its top.
+    fn draw_key(&self, keyboard: &Keyboard, key: Key, x: f32, y: f32) {
+        let write = |text: &str| {
+            let middle = y + KEY.1 / 2.0;
+            self.canvas
+                .label(Font::Body, x, middle, TEXT, Align::Center, text);
+        };
+        let draw = |symbol: &Texture, color| {
+            let side = SYMBOL as f32;
+            let (x, y) = (x - side / 2.0, y + ((KEY.1 - side) / 2.0).floor());
+            self.canvas.stencil(symbol, x, y, (side, side), [color; 2]);
+        };
+        match key {
+            Key::Char(' ') => {
+                self.canvas.rect(x - 14.0, y + 17.0, 28.0, 2.0, [MUTED; 4]);
+            }
+            Key::Char(c) => write(c.encode_utf8(&mut [0; 4])),
+            Key::Symbols if keyboard.page == Page::Symbols => write("abc"),
+            Key::Symbols => write("#+="),
+            Key::Shift => {
+                let color = match keyboard.page {
+                    Page::Small => TEXT,
+                    Page::Capital | Page::Capitals => PEACH,
+                    Page::Symbols => MUTED,
+                };
+                draw(&self.art.shift, color);
+                if keyboard.page == Page::Capitals {
+                    self.canvas.rect(x - 7.0, y + 22.0, 14.0, 2.0, [PEACH; 4]);
+                }
+            }
+            Key::Delete => draw(&self.art.erase, TEXT),
+            Key::Left => draw(&self.art.left, TEXT),
+            Key::Right => draw(&self.art.right, TEXT),
+        }
+    }
+
     fn draw_tweaks(&self, rows: &[Row]) {
         let text = self.text();
         let tweaks = self.selected_tweaks();
@@ -1744,7 +2578,13 @@ impl<'a> App<'a> {
                 };
                 (text.async_card_read, read.to_owned())
             }
-            Row::SaveSlot => (text.save_slot, tweaks.save_slot.to_string()),
+            Row::SaveSlot => {
+                let slot = tweaks.save_slot;
+                let game = self.selected_game().map(shared_key).unwrap_or_default();
+                let name = self.shared.names.get(&slots::key(&game, slot));
+                (text.save_slot, self.slot_name(slot, name))
+            }
+            Row::Sync => (text.sync_game, String::new()),
             Row::Keys => {
                 let usual = tweaks.keys == Default::default();
                 let keys = if usual { text.auto } else { text.changed };
@@ -1784,14 +2624,52 @@ impl<'a> App<'a> {
                 }
                 None => continue,
             };
+            self.draw_choice(self.draw_row(index), ROW_MARGIN, name, &value);
+        }
+        self.draw_row_ring();
+        self.draw_scroll_bar(&LIST, list.len(), self.list.scroll);
+    }
+
+    /// A row where the value matters more than the whole name.
+    fn draw_choice(&self, (x, y): (f32, f32), margin: f32, name: &str, value: &str) {
+        let right = ROW.0 - ROW_MARGIN;
+        let room = right - margin - 14.0 - self.canvas.width(Font::Small, value);
+        let name = &self.lines(Font::Body, name, room, 1)[0];
+        let middle = y + ROW_MIDDLE;
+        self.canvas
+            .label(Font::Body, x + margin, middle, TEXT, Align::Left, name);
+        self.canvas
+            .label(Font::Small, x + right, middle, PEACH, Align::Right, value);
+    }
+
+    /// The save slots with their dates, and one to add another. A dot marks the one in use.
+    fn draw_slots(&self, list: &SlotList) {
+        const MARGIN: f32 = ROW_MARGIN + 18.0;
+        let text = self.text();
+        let chosen = self.selected_tweaks().save_slot;
+        for index in LIST.visible(list.len(), self.list.scroll, HINTS_TOP) {
             let (x, y) = self.draw_row(index);
-            let room = ROW.0 - 42.0 - self.canvas.width(Font::Small, &value);
-            let name = &self.lines(Font::Body, name, room, 1)[0];
-            self.canvas
-                .text(Font::Body, x + 14.0, y + 8.0, TEXT, Align::Left, name);
-            let right = x + ROW.0 - 14.0;
-            self.canvas
-                .text(Font::Small, right, y + 10.0, PEACH, Align::Right, &value);
+            let middle = y + ROW_MIDDLE;
+            let Some(slot) = list.slots.get(index) else {
+                // A plus sign.
+                let (left, top) = (x + ROW_MARGIN - 1.0, (middle - 5.0).round());
+                self.canvas.rect(left, top + 4.0, 10.0, 2.0, [PEACH; 4]);
+                self.canvas.rect(left + 4.0, top, 2.0, 10.0, [PEACH; 4]);
+                let (x, new) = (x + MARGIN, text.slot_new);
+                self.canvas
+                    .label(Font::Body, x, middle, PEACH, Align::Left, new);
+                continue;
+            };
+            if slot.number == chosen {
+                self.draw_dot(x + ROW_MARGIN, middle, [GOOD; 2]);
+            }
+            let value = match (slot.here, slot.there) {
+                (Some(_), _) => self.date(slot.here),
+                (None, Some(_)) => text.slot_there_only.to_owned(),
+                (None, None) => text.slot_empty.to_owned(),
+            };
+            let name = self.slot_name(slot.number, slot.name.as_deref());
+            self.draw_choice((x, y), MARGIN, &name, &value);
         }
         self.draw_row_ring();
         self.draw_scroll_bar(&LIST, list.len(), self.list.scroll);
@@ -1820,13 +2698,14 @@ impl<'a> App<'a> {
         for index in LIST.visible(rows.len(), self.list.scroll, HINTS_TOP) {
             let (name, value) = &rows[index];
             let (x, y) = self.draw_row(index);
+            let middle = y + ROW_MIDDLE;
             self.canvas
-                .text(Font::Body, x + 14.0, y + 8.0, TEXT, Align::Left, name);
-            let room = ROW.0 - 42.0 - self.canvas.width(Font::Body, name);
+                .label(Font::Body, x + ROW_MARGIN, middle, TEXT, Align::Left, name);
+            let room = ROW.0 - 3.0 * ROW_MARGIN - self.canvas.width(Font::Body, name);
             let value = &self.lines(Font::Small, value, room, 1)[0];
-            let right = x + ROW.0 - 14.0;
+            let right = x + ROW.0 - ROW_MARGIN;
             self.canvas
-                .text(Font::Small, right, y + 10.0, PEACH, Align::Right, value);
+                .label(Font::Small, right, middle, PEACH, Align::Right, value);
         }
         self.draw_row_ring();
         self.draw_scroll_bar(&LIST, rows.len(), self.list.scroll);
@@ -1841,15 +2720,16 @@ impl<'a> App<'a> {
         }
         for index in LIST.visible(browser.folders.len(), self.list.scroll, HINTS_TOP) {
             let (x, y) = self.draw_row(index);
+            let middle = y + ROW_MIDDLE;
             // A folder with its tab.
-            let (left, top) = (x + 14.0, y + 11.0);
+            let (left, top) = (x + ROW_MARGIN, (middle - 7.0).round());
             let [light, deep] = [PEACH.fade(0.9), ROSE.fade(0.9)];
             self.canvas.rect(left, top, 8.0, 4.0, [light; 4]);
             self.canvas
                 .rect(left, top + 3.0, 18.0, 11.0, [light, light, deep, deep]);
             let name = &self.lines(Font::Body, &browser.folders[index], ROW.0 - 56.0, 1)[0];
             self.canvas
-                .text(Font::Body, x + 42.0, y + 8.0, TEXT, Align::Left, name);
+                .label(Font::Body, x + 42.0, middle, TEXT, Align::Left, name);
         }
         self.draw_row_ring();
     }
@@ -1869,6 +2749,25 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Where the buttons go while L is held.
+    fn moves(&self) -> Vec<Hint> {
+        let text = self.text();
+        let go = |key, label, to| Hint {
+            key,
+            label,
+            action: Action::Go(to),
+        };
+        let mut moves = vec![
+            go("UP", text.first, Direction::First),
+            go("DOWN", text.last, Direction::Last),
+            go("R", text.page_up, Direction::PageUp),
+        ];
+        if self.has_letters() {
+            moves.insert(2, go("SIDES", text.letter, Direction::LetterAfter));
+        }
+        moves
+    }
+
     /// What the buttons do now, and where that is written.
     fn hints(&self) -> Vec<(Hint, f32, f32)> {
         let text = self.text();
@@ -1878,6 +2777,16 @@ impl<'a> App<'a> {
             _ => text.by_title,
         };
         let hints = match &self.view {
+            _ if self.asking_sync.is_some() => vec![
+                hint("A", text.synchronize, Action::Confirm),
+                hint("X", text.carry_on, Action::X),
+                hint("B", text.cancel, Action::Back),
+            ],
+            View::Games if self.has_more() => vec![
+                hint("A", text.slot_pick, Action::Confirm),
+                hint("X", text.synchronize, Action::X),
+                hint("B", text.cheats, Action::Back),
+            ],
             View::Games => vec![
                 hint("A", text.play, Action::Confirm),
                 hint("Y", sort, Action::Y),
@@ -1889,18 +2798,46 @@ impl<'a> App<'a> {
                 hint("START", text.quit, Action::Quit),
             ],
             View::Scan(_) => vec![hint("B", text.back, Action::Back)],
+            View::Typing(_) => vec![
+                hint("B", text.cancel, Action::Back),
+                hint("Y", text.delete, Action::Y),
+                hint("X", text.done, Action::X),
+            ],
+            View::Slots(list) => {
+                let back = hint("B", text.back, Action::Back);
+                match list.slots.get(self.list.selected) {
+                    None => vec![hint("A", text.create, Action::Confirm), back],
+                    Some(_) => {
+                        let start = if list.playing {
+                            text.play
+                        } else {
+                            text.use_slot
+                        };
+                        vec![
+                            hint("A", start, Action::Confirm),
+                            hint("X", text.rename, Action::X),
+                            back,
+                        ]
+                    }
+                }
+            }
             View::Folders(_) => vec![
                 hint("A", text.open, Action::Confirm),
                 hint("B", text.back, Action::Back),
                 hint("X", text.use_folder, Action::X),
             ],
         };
+        self.spread(hints, 0.0, Screen::Bottom.width())
+    }
+
+    /// Puts hints at the same distance from each other and from both sides.
+    fn spread(&self, hints: Vec<Hint>, left: f32, right: f32) -> Vec<(Hint, f32, f32)> {
         let widths: Vec<_> = hints
             .iter()
             .map(|h| self.hint_width(h.key, h.label))
             .collect();
-        let gap = (320.0 - widths.iter().sum::<f32>()) / (hints.len() + 1) as f32;
-        let mut x = gap;
+        let gap = (right - left - widths.iter().sum::<f32>()) / (hints.len() + 1) as f32;
+        let mut x = left + gap;
         hints
             .into_iter()
             .zip(widths)
@@ -1913,33 +2850,44 @@ impl<'a> App<'a> {
     }
 
     fn draw_hints(&self) {
-        let [above, below] = [Color::rgba(14, 28, 35, 205), Color::rgba(8, 18, 24, 235)];
+        // What scrolls behind them must not be read through them.
+        let [above, below] = [Color::rgba(14, 28, 35, 246), Color::rgba(8, 18, 24, 252)];
         let height = HEIGHT - HINTS_TOP;
         self.canvas
             .rect(0.0, HINTS_TOP, 320.0, height, [above, above, below, below]);
-        let edge = TEXT.fade(0.22);
-        self.canvas.rect(0.0, HINTS_TOP, 320.0, 1.0, [edge; 4]);
+        // Only the games have other buttons here while L is held.
+        let is_lit = matches!(self.view, View::Games) && self.has_more();
+        let (edge, height, light) = if is_lit {
+            ([PEACH, ROSE, PEACH, ROSE], 2.0, LIT)
+        } else {
+            ([TEXT.fade(0.22); 4], 1.0, KEY_COLOR)
+        };
+        self.canvas.rect(0.0, HINTS_TOP, 320.0, height, edge);
         for (hint, left, _) in self.hints() {
-            self.draw_hint(hint.key, hint.label, left, HINTS_TOP + 9.0);
+            self.draw_hint_in(light, hint.key, hint.label, left, HINTS_MIDDLE);
         }
     }
 
-    /// The symbol of a round button. The others have their name written on them.
+    /// The symbol of a button, or of two. The others have their name written on them.
     fn symbol(key: &str) -> Option<&'static str> {
         Some(match key {
             "A" => "\u{E0A0}",
             "B" => "\u{E0A1}",
             "X" => "\u{E0A2}",
             "Y" => "\u{E0A3}",
+            "UP" => "\u{E0B9}",
+            "DOWN" => "\u{E0BA}",
+            "SIDES" => "\u{E0BB}\u{E0BC}",
+            "L" => "\u{E0C0}",
+            "R" => "\u{E0C1}",
             _ => return None,
         })
     }
 
     fn key_width(key: &str) -> f32 {
-        if Self::symbol(key).is_some() {
-            17.0
-        } else {
-            48.0
+        match Self::symbol(key) {
+            Some(symbol) => 17.0 * symbol.chars().count() as f32,
+            None => 48.0,
         }
     }
 
@@ -1947,34 +2895,29 @@ impl<'a> App<'a> {
         Self::key_width(key) + 6.0 + self.canvas.width(Font::Body, label)
     }
 
-    fn draw_hint(&self, key: &str, label: &str, x: f32, y: f32) {
+    fn draw_hint(&self, key: &str, label: &str, x: f32, middle: f32) {
+        self.draw_hint_in(KEY_COLOR, key, label, x, middle);
+    }
+
+    fn draw_hint_in(&self, light: Color, key: &str, label: &str, x: f32, middle: f32) {
         let width = Self::key_width(key);
         let x = x.round();
-        let light = TEXT.fade(0.92);
         if let Some(symbol) = Self::symbol(key) {
+            let y = middle - Font::Keys.middle();
             self.canvas
                 .text(Font::Keys, x, y, light, Align::Left, symbol);
         } else {
+            let height = 16.0;
+            let y = (middle - height / 2.0).round();
             self.canvas
-                .stencil(&self.art.wide_key, x, y, (width, 16.0), [light; 2]);
+                .stencil(&self.art.wide_key, x, y, (width, height), [light; 2]);
             let ink = Color::rgb(22, 36, 44);
-            self.canvas.text(
-                Font::Small,
-                x + width / 2.0,
-                y + 1.0,
-                ink,
-                Align::Center,
-                key,
-            );
+            let (x, y) = (x + width / 2.0, y + height / 2.0 - Font::Small.middle());
+            self.canvas.text(Font::Small, x, y, ink, Align::Center, key);
         }
-        self.canvas.text(
-            Font::Body,
-            x + width + 6.0,
-            y - 1.0,
-            TEXT,
-            Align::Left,
-            label,
-        );
+        let x = x + width + 6.0;
+        self.canvas
+            .label(Font::Body, x, middle, TEXT, Align::Left, label);
     }
 
     /// Shows the games as they are found.

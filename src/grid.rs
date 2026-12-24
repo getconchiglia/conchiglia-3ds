@@ -8,6 +8,12 @@ pub enum Direction {
     Right,
     PageUp,
     PageDown,
+    First,
+    Last,
+    /// To another initial, which only the games have: see
+    /// [`Library::letter`](crate::library::Library::letter).
+    LetterBefore,
+    LetterAfter,
 }
 
 /// Cells of the same size in rows, of which only some fit on the screen.
@@ -40,6 +46,9 @@ impl Grid {
             Direction::Down => selected,
             Direction::PageUp => selected.saturating_sub(page),
             Direction::PageDown => (selected + page).min(last),
+            Direction::First => 0,
+            Direction::Last => last,
+            Direction::LetterBefore | Direction::LetterAfter => selected,
         }
     }
 
@@ -118,10 +127,14 @@ mod tests {
             (7, Right, 7),
             (0, PageDown, 6),
             (7, PageUp, 1),
+            (5, First, 0),
+            (1, Last, 7),
+            (4, LetterAfter, 4),
         ] {
             assert_eq!(GRID.step(from, 8, direction), to, "{from} {direction:?}");
         }
         assert_eq!(GRID.step(0, 0, Down), 0);
+        assert_eq!(GRID.step(0, 0, Last), 0);
         let list = Grid { columns: 1, ..GRID };
         assert_eq!(list.step(1, 3, Right), 1);
     }

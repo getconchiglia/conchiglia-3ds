@@ -16,8 +16,10 @@ for font in small:550:8.1 body:600:9.9 title:750:14.4; do
     fonttools varLib.instancer "$source" "wght=${rest%:*}" -o "$work/$name.ttf" -q
     mkbcfnt -s "${rest#*:}" -w "$work/characters" -o "$name.bcfnt" "$work/$name.ttf"
 done
-# The buttons, in the filled variant that the font only offers as a stylistic set.
-python3 - ConsoleSansExt.otf "$work/keys.otf" <<'PY'
+# The buttons, in the filled variant that the font only offers as a stylistic set:
+# A, B, X, Y, then up, down, left and right, then L and R.
+buttons="E0A0 E0A1 E0A2 E0A3 E0B9 E0BA E0BB E0BC E0C0 E0C1"
+python3 - ConsoleSansExt.otf "$work/keys.otf" $buttons <<'PY'
 import sys
 from fontTools.ttLib import TTFont
 font = TTFont(sys.argv[1])
@@ -26,10 +28,10 @@ for lookup in font["GSUB"].table.LookupList.Lookup:
     for table in lookup.SubTable:
         filled.update(getattr(getattr(table, "ExtSubTable", table), "mapping", {}))
 for table in font["cmap"].tables:
-    for code in range(0xE0A0, 0xE0A4):
+    for code in (int(button, 16) for button in sys.argv[3:]):
         if code in table.cmap:
             table.cmap[code] = filled["uni%04X" % code]
 font.save(sys.argv[2])
 PY
-printf '%s\n' 0xE0A0 0xE0A1 0xE0A2 0xE0A3 > "$work/buttons"
+printf '0x%s\n' $buttons > "$work/buttons"
 mkbcfnt -s 12.75 -w "$work/buttons" -o keys.bcfnt "$work/keys.otf"

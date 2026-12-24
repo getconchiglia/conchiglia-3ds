@@ -4,6 +4,7 @@
 //! would wait forever for a server that has gone away. This one never blocks, and
 //! keeps the time by itself. It only speaks plain HTTP.
 
+use std::cell::Cell;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::thread::sleep;
@@ -22,17 +23,19 @@ const MAX_HEAD: usize = 16 * 1024;
 /// its own to do that.
 pub struct Http<C> {
     connect: C,
+    /// The last connection and its host, for the next request.
+    open: Cell<Option<(String, TcpStream)>>,
 }
 
 impl<C: Fn(SocketAddr) -> io::Result<TcpStream>> Http<C> {
     pub fn new(connect: C) -> Self {
-        Self { connect }
+        Self {
+            connect,
+            open: Cell::default(),
+        }
     }
-}
 
-impl<C: Fn(SocketAddr) -> io::Result<TcpStream>> Transport for Http<C> {
-    fn send(&self, request: &Request) -> io::Result<Response> {
-        let (host, path) = split(&request.url)?;
+    fn connect(&self, host: &str) -> io::Result<TcpStream> {
         let address = if host.contains(':') {
             host.to_socket_addrs()
         } else {
@@ -41,22 +44,57 @@ impl<C: Fn(SocketAddr) -> io::Result<TcpStream>> Transport for Http<C> {
         // The console has no IPv6.
         let address = address?.find(SocketAddr::is_ipv4);
         let address = address.ok_or_else(|| io::Error::new(ErrorKind::NotFound, host))?;
-        let mut stream = (self.connect)(address)?;
+        let stream = (self.connect)(address)?;
         stream.set_nonblocking(true)?;
+        Ok(stream)
+    }
 
-        let mut message = format!(
-            "{} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+    /// Keeps the connection open if the server does.
+    fn finish(&self, host: &str, stream: TcpStream, (response, goes_on): Answer) -> Response {
+        if goes_on {
+            self.open.set(Some((host.to_owned(), stream)));
+        }
+        response
+    }
+}
+
+/// And whether the server waits for another request.
+type Answer = (Response, bool);
+
+impl<C: Fn(SocketAddr) -> io::Result<TcpStream>> Transport for Http<C> {
+    fn send(&self, request: &Request) -> io::Result<Response> {
+        let (host, path) = split(&request.url)?;
+        let mut head = format!(
+            "{} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n",
             request.method,
             request.body.len()
         );
         for (name, value) in &request.headers {
-            message += &format!("{name}: {value}\r\n");
+            head += &format!("{name}: {value}\r\n");
         }
-        message += "\r\n";
-        write(&mut stream, message.as_bytes())?;
-        write(&mut stream, request.body)?;
-        read(&mut stream)
+        head += "\r\n";
+        let open = self.open.take().filter(|(to, _)| to == host);
+        if let Some((_, mut stream)) = open {
+            match exchange(&mut stream, &head, request.body) {
+                Ok(answer) => return Ok(self.finish(host, stream, answer)),
+                Err(error) if error.kind() == ErrorKind::TimedOut => return Err(error),
+                // The server may have closed it in the meantime. If it did what we asked
+                // all the same, it says so when it is asked again.
+                Err(_) => {}
+            }
+        }
+        let mut stream = self.connect(host)?;
+        let answer = exchange(&mut stream, &head, request.body)?;
+        Ok(self.finish(host, stream, answer))
     }
+}
+
+fn exchange(stream: &mut TcpStream, head: &str, body: &[u8]) -> io::Result<Answer> {
+    // Together, if they are short: the network waits for more after a small piece.
+    let (first, rest) = body.split_at(body.len().min(PIECE.saturating_sub(head.len())));
+    write(stream, &[head.as_bytes(), first].concat())?;
+    write(stream, rest)?;
+    read(stream)
 }
 
 /// The host, with its port if there is one, and the path.
@@ -103,7 +141,7 @@ fn write(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn read(stream: &mut impl Read) -> io::Result<Response> {
+fn read(stream: &mut impl Read) -> io::Result<Answer> {
     let wrong = || io::Error::new(ErrorKind::InvalidData, "not an HTTP answer");
     let mut data = Vec::new();
     let mut buffer = vec![0; PIECE];
@@ -112,14 +150,7 @@ fn read(stream: &mut impl Read) -> io::Result<Response> {
         data.extend_from_slice(&buffer[..count]);
         io::Result::Ok(count > 0)
     };
-    let end = loop {
-        if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at;
-        }
-        if data.len() > MAX_HEAD || !more(&mut data)? {
-            return Err(wrong());
-        }
-    };
+    let end = find(&mut data, 0, b"\r\n\r\n", &mut more)?.ok_or_else(wrong)?;
     let mut body = data.split_off(end + 4);
     let head = String::from_utf8(data).map_err(|_| wrong())?;
     let mut lines = head.lines();
@@ -131,11 +162,11 @@ fn read(stream: &mut impl Read) -> io::Result<Response> {
         found.next().map(|(_, value)| value.trim().to_owned())
     };
 
-    // Our server always tells the length. A proxy may not, but we asked for the
-    // connection to be closed at the end.
+    let mut goes_on = !header("Connection").is_some_and(|c| c.eq_ignore_ascii_case("close"))
+        && !head.starts_with("HTTP/1.0");
+    // Our server always tells the length. A proxy may not.
     if header("Transfer-Encoding").is_some() {
-        while body.len() <= 2 * MAX_BODY && more(&mut body)? {}
-        body = join_chunks(&body).ok_or_else(wrong)?;
+        body = read_chunks(body, &mut more)?.ok_or_else(wrong)?;
     } else if let Some(len) = header("Content-Length") {
         let len: usize = len.parse().map_err(|_| wrong())?;
         if len > MAX_BODY {
@@ -148,31 +179,65 @@ fn read(stream: &mut impl Read) -> io::Result<Response> {
         }
         body.truncate(len);
     } else {
+        goes_on = false;
         while body.len() <= MAX_BODY && more(&mut body)? {}
     }
     if body.len() > MAX_BODY {
         return Err(wrong());
     }
-    Ok(Response {
+    let response = Response {
         status,
         signature: header(SIGNATURE_HEADER),
         body,
-    })
+    };
+    Ok((response, goes_on))
 }
 
-/// A body sent in pieces, each after its length.
-fn join_chunks(mut data: &[u8]) -> Option<Vec<u8>> {
+/// Adds what arrives next, and returns whether there was anything.
+type More<'a> = dyn FnMut(&mut Vec<u8>) -> io::Result<bool> + 'a;
+
+/// Reads a body that comes in pieces, each after its length. `data` is what has already
+/// arrived. `None` if it makes no sense.
+fn read_chunks(mut data: Vec<u8>, more: &mut More) -> io::Result<Option<Vec<u8>>> {
     let mut body = Vec::new();
     loop {
-        let end = data.windows(2).position(|w| w == b"\r\n")?;
-        let line = std::str::from_utf8(&data[..end]).ok()?;
-        let len = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+        let Some(end) = find(&mut data, 0, b"\r\n", more)? else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&data[..end]).unwrap_or_default();
+        let len = line.split(';').next().unwrap_or_default().trim();
+        let len = usize::from_str_radix(len, 16).ok();
+        let Some(len) = len.filter(|len| body.len() + len <= MAX_BODY) else {
+            return Ok(None);
+        };
         if len == 0 {
-            return Some(body);
+            // There may be more headers, which end like the others.
+            let end = find(&mut data, end, b"\r\n\r\n", more)?;
+            return Ok(end.map(|_| body));
         }
-        data = &data[end + 2..];
-        body.extend_from_slice(data.get(..len)?);
-        data = data.get(len..)?.strip_prefix(b"\r\n")?;
+        let start = end + 2;
+        while data.len() < start + len + 2 {
+            if !more(&mut data)? {
+                return Ok(None);
+            }
+        }
+        body.extend_from_slice(&data[start..start + len]);
+        if !data[start + len..].starts_with(b"\r\n") {
+            return Ok(None);
+        }
+        data.drain(..start + len + 2);
+    }
+}
+
+/// Where `end` is in what arrives. `None` if it does not come soon.
+fn find(data: &mut Vec<u8>, from: usize, end: &[u8], more: &mut More) -> io::Result<Option<usize>> {
+    loop {
+        if let Some(at) = data[from..].windows(end.len()).position(|w| w == end) {
+            return Ok(Some(from + at));
+        }
+        if data.len() > from + MAX_HEAD || !more(data)? {
+            return Ok(None);
+        }
     }
 }
 
@@ -238,6 +303,59 @@ mod tests {
         assert_eq!((response.status, &*response.body), (502, &b"oops"[..]));
     }
 
+    /// Reads a request without a body.
+    fn receive(stream: &mut TcpStream) -> bool {
+        let mut got = Vec::new();
+        let mut buffer = [0; 512];
+        while !got.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut buffer).unwrap() {
+                0 => return false,
+                count => got.extend_from_slice(&buffer[..count]),
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn goes_on_with_the_same_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let whole = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na";
+        let pieces = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nb\r\n0\r\n\r\n";
+        let last = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nc";
+        let server = thread::spawn(move || {
+            // The first connection is lost while nothing is asked, the second is closed as
+            // announced, and the third by us.
+            for answers in [&[whole, pieces][..], &[whole, last], &[pieces]] {
+                let (mut stream, _) = listener.accept().unwrap();
+                for answer in answers {
+                    assert!(receive(&mut stream));
+                    stream.write_all(answer.as_bytes()).unwrap();
+                }
+            }
+        });
+        let connections = Cell::new(0);
+        let http = Http::new(|address| {
+            connections.set(connections.get() + 1);
+            TcpStream::connect::<SocketAddr>(address)
+        });
+        let mut bodies = Vec::new();
+        for expected in [1, 1, 2, 2, 3] {
+            let request = Request {
+                method: "GET",
+                url: format!("http://{host}/"),
+                headers: [("a", "1".into()), ("b", "2".into()), ("c", "3".into())],
+                body: &[],
+            };
+            bodies.extend(http.send(&request).unwrap().body);
+            assert_eq!(connections.get(), expected);
+            // Long enough to notice that it was closed.
+            sleep(Duration::from_millis(30));
+        }
+        assert_eq!(bodies, b"abacb");
+        server.join().unwrap();
+    }
+
     #[test]
     fn refuses_nonsense() {
         for answer in [
@@ -246,6 +364,9 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort",
             "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nabc\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
         ] {
             assert!(exchange(answer.into(), b"").0.is_err(), "{answer}");
         }

@@ -8,6 +8,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use conchiglia_core::store::free_backup;
+
 /// Enough for nearly every game.
 pub const USUAL_LEN: u64 = 512 * 1024;
 /// Some saves are larger than what we want to keep in memory.
@@ -73,20 +75,14 @@ fn write(new: &Path, save: &Path, len: u64, wanted: u64) -> io::Result<()> {
 /// Puts `new` in the place of `save`, which becomes the backup. Nothing is ever
 /// deleted, so that both are on the card whenever this is interrupted.
 fn replace(save: &Path, new: &Path) -> io::Result<()> {
-    let mut backup = beside(save, ".bak");
-    let mut number = 1;
-    // An older backup may be the only good one.
-    while backup.try_exists()? {
-        number += 1;
-        backup = beside(save, &format!(".bak{number}"));
-    }
+    let backup = free_backup(save)?;
     fs::rename(save, &backup)?;
     fs::rename(new, save).inspect_err(|_| {
         let _ = fs::rename(&backup, save);
     })
 }
 
-/// `a.sav` and `.bak` make `a.sav.bak`, which is not taken for a save.
+/// `a.sav` and `.new` make `a.sav.new`, which is not taken for a save.
 fn beside(save: &Path, suffix: &str) -> PathBuf {
     let mut path = OsString::from(save);
     path.push(suffix);

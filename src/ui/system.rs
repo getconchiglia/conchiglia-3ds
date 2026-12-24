@@ -101,6 +101,67 @@ fn check(result: i32) -> Result<(), String> {
     }
 }
 
+mod power {
+    unsafe extern "C" {
+        pub fn ptmuInit() -> i32;
+        pub fn ptmuExit();
+        pub fn PTMU_GetBatteryLevel(level: *mut u8) -> i32;
+        pub fn PTMU_GetBatteryChargeState(charging: *mut u8) -> i32;
+        pub fn srvSetBlockingPolicy(non_blocking: bool);
+        pub fn mcuHwcInit() -> i32;
+        pub fn mcuHwcExit();
+        pub fn MCUHWC_GetBatteryLevel(percent: *mut u8) -> i32;
+    }
+}
+
+/// The battery of the console.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Battery {
+    pub percent: u8,
+    pub is_charging: bool,
+}
+
+impl Battery {
+    /// `None` if the console does not tell.
+    pub fn read() -> Option<Self> {
+        let (mut level, mut charging) = (0, 0);
+        // SAFETY: the service is open in between, and the places live long enough.
+        let result = unsafe {
+            check(power::ptmuInit()).and_then(|()| {
+                let result = check(power::PTMU_GetBatteryLevel(&mut level))
+                    .and_then(|()| check(power::PTMU_GetBatteryChargeState(&mut charging)));
+                power::ptmuExit();
+                result
+            })
+        };
+        result.ok()?;
+        // Only from 0 to 5, where 1 means that it is nearly empty.
+        let about = level.min(5) * 20;
+        Some(Self {
+            percent: percent().unwrap_or(about),
+            is_charging: charging != 0,
+        })
+    }
+}
+
+/// What the chip that looks after the battery says. Not every console lets us ask, and
+/// only one program at a time can, so it is not kept open.
+fn percent() -> Option<u8> {
+    let mut percent = 0;
+    // SAFETY: as above. Waiting for our turn could take forever.
+    let result = unsafe {
+        power::srvSetBlockingPolicy(true);
+        let opened = check(power::mcuHwcInit());
+        power::srvSetBlockingPolicy(false);
+        opened.and_then(|()| {
+            let result = check(power::MCUHWC_GetBatteryLevel(&mut percent));
+            power::mcuHwcExit();
+            result
+        })
+    };
+    result.ok().map(|()| percent.min(100))
+}
+
 /// Whether B is held, while something long keeps the usual input from being read.
 /// Only call it as long as `Hid` is open.
 pub fn wants_to_stop() -> bool {

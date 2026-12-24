@@ -77,6 +77,16 @@ pub fn cloud_file(root: &Path) -> PathBuf {
     root.join(DIR).join("cloud.json")
 }
 
+/// Copies of the saves that are on the server, so that only what changes has to travel.
+pub fn copies_folder(root: &Path) -> PathBuf {
+    root.join(DIR).join("cloud")
+}
+
+/// What the user calls the save slots.
+pub fn names_file(root: &Path) -> PathBuf {
+    root.join(DIR).join("slots.json")
+}
+
 /// The picture of a game, if the user has added one.
 pub fn cover_file(root: &Path, game_code: &str) -> PathBuf {
     let covers = root.join(DIR).join("covers");

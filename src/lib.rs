@@ -13,6 +13,7 @@ pub mod glass;
 pub mod grid;
 pub mod homebrew;
 pub mod http;
+pub mod keyboard;
 pub mod library;
 pub mod picture;
 pub mod qr;

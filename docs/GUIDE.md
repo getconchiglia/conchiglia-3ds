@@ -21,6 +21,10 @@ not appear in the HOME menu. A second program, for homebrew, is installed the fi
 you start a program that is not a commercial game. Those are hidden unless you turn them on
 in the settings.
 
+Hold L to see what else the buttons do. The hints that change light up on both screens. In
+long lists too, L with up and down goes to the first and the last row, and L with R goes back
+a page.
+
 When you leave a game, the console goes to the HOME menu and not back to the launcher.
 
 To delete a game, press SELECT and hold X. Its save stays on the card.
@@ -43,8 +47,23 @@ Saves are next to their game, or in a folder called `saves` beside it. New ones 
 there, with the size the game needs, or 512 KB if it is not known. A save that is too small
 is made larger, and the original stays beside it as `.sav.bak`.
 
-A game can have up to ten saves, chosen in its settings. The others are named `.sav1`,
-`.sav2` and so on.
+### Save slots
+
+A game can have up to ten saves, so that it can be started over without losing any. Press B
+on a game and choose "Save slot" to see them, with the date of the progress in each:
+
+| Button | Action |
+| --- | --- |
+| A | Use the slot, or create a new one |
+| X | Give it a name |
+| SELECT | Delete it. Hold X to confirm |
+
+If more than one slot is in use, the launcher asks which one to play every time the game
+starts. The last one is already selected, so pressing A again is enough. With only one in
+use the game starts at once: hold L and press A to choose, or to begin a new slot.
+
+The first slot is the usual save. The others are in the folder `saves`, named `.sav1`,
+`.sav2` and so on. A deleted save stays beside the others as `.bak`.
 
 ## Covers
 
@@ -54,8 +73,8 @@ game, such as `ABCE.png`. Without a cover, the launcher shows the icon of the ga
 ## Cheats
 
 The launcher reads a cheat database in the `usrcheat.dat` format. Copy it to
-`3ds/conchiglia/usrcheat.dat`, then choose the cheats in the settings of a game. Only cheats
-for that exact version of the game are shown.
+`3ds/conchiglia/usrcheat.dat`, then choose the cheats in the settings of a game, or hold L
+and press B on it. Only cheats for that exact version of the game are shown.
 
 ## Wide screen
 
@@ -84,12 +103,27 @@ Saves can be shared with other consoles and with
 
 The server, the user and the token can also be typed.
 
-Saves are compared when the launcher opens and before a game starts. The console does not
-come back here after a game, so **open the launcher after playing** to send the new save.
+All saves are synchronized when the launcher opens. The console does not come back here
+after a game, so **open the launcher after playing** to send the new save. "Synchronize this
+game", in the settings of a game, does it for that game only, and so do L and X together on
+the game.
 
-The most recent save wins. If it replaces one with progress of its own, that one stays
-beside it as `.sav.bak`. Without a connection, press A twice to play anyway. The saves of DSi
-games from the online shop are not shared.
+Before a game starts, its save is compared with the one on the server. If they differ, the
+launcher shows when each was made, marks the one that would stay, and asks what to do:
+
+- **Synchronize**, and then play;
+- **Continue** with the save on the console;
+- go back.
+
+When only one of the two has changed, that one stays. When both have, the most recent stays,
+and the other is kept: on the server, or beside the save as `.sav.bak`.
+
+Slots are shared with their names. Deleting one deletes it on the other devices too, unless
+one of them has gone on with it.
+
+Without a connection, press A twice to play anyway. If the server and the launcher are too
+far apart in version, or if something else answers at that address, a message tells what to
+update or correct. The saves of DSi games from the online shop are not shared.
 
 ## What is written on the console
 

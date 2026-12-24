@@ -21,11 +21,30 @@ pub enum Action {
     Fling(f32),
 }
 
+const DIRECTIONS: [(KeyPad, Direction); 6] = [
+    (KeyPad::UP, Direction::Up),
+    (KeyPad::DOWN, Direction::Down),
+    (KeyPad::LEFT, Direction::Left),
+    (KeyPad::RIGHT, Direction::Right),
+    (KeyPad::R, Direction::PageDown),
+    // Only while typing: otherwise it is `WITH_L` that counts.
+    (KeyPad::L, Direction::PageUp),
+];
+/// What L makes of them while it is held.
+const WITH_L: [(KeyPad, Direction); 5] = [
+    (KeyPad::UP, Direction::First),
+    (KeyPad::DOWN, Direction::Last),
+    (KeyPad::LEFT, Direction::LetterBefore),
+    (KeyPad::RIGHT, Direction::LetterAfter),
+    (KeyPad::R, Direction::PageUp),
+];
+
 #[derive(Default)]
 pub struct Input {
     /// Frames since a direction was pressed.
     held: u32,
     x_held: bool,
+    l_held: bool,
     stylus: Option<Stylus>,
     /// Until it leaves the screen.
     stylus_ignored: bool,
@@ -39,11 +58,13 @@ struct Stylus {
 }
 
 impl Input {
-    pub fn read(&mut self, hid: &mut Hid) -> Option<Action> {
+    /// L changes what the other buttons do, except while `typing`: there it moves the caret.
+    pub fn read(&mut self, hid: &mut Hid, typing: bool) -> Option<Action> {
         hid.scan_input();
         let down = hid.keys_down();
         let held = hid.keys_held();
         self.x_held = held.contains(KeyPad::X);
+        self.l_held = held.contains(KeyPad::L);
         if let Some(action) = self.touch(hid, held.contains(KeyPad::TOUCH)) {
             return Some(action);
         }
@@ -59,15 +80,30 @@ impl Input {
                 return Some(action);
             }
         }
+        let directions = if self.l_held && !typing {
+            WITH_L.as_slice()
+        } else {
+            &DIRECTIONS
+        };
+        let direction = |keys: KeyPad| {
+            let mut directions = directions.iter();
+            let found = directions.find(|(key, _)| keys.intersects(*key));
+            found.map(|(_, direction)| *direction)
+        };
         direction(down)
             .inspect(|_| self.held = 0)
-            .or_else(|| self.repeat(held))
+            .or_else(|| self.repeat(direction(held)))
             .map(Action::Go)
     }
 
     /// Whether X is being held.
     pub fn x_held(&self) -> bool {
         self.x_held
+    }
+
+    /// Whether L is being held.
+    pub fn l_held(&self) -> bool {
+        self.l_held
     }
 
     /// Where the stylus has been resting since it touched the screen.
@@ -82,10 +118,10 @@ impl Input {
     }
 
     /// Repeats a direction while it is held.
-    fn repeat(&mut self, held: KeyPad) -> Option<Direction> {
+    fn repeat(&mut self, held: Option<Direction>) -> Option<Direction> {
         const DELAY: u32 = 18;
         const INTERVAL: u32 = 5;
-        let direction = direction(held)?;
+        let direction = held?;
         self.held += 1;
         (self.held >= DELAY && self.held.is_multiple_of(INTERVAL)).then_some(direction)
     }
@@ -127,17 +163,4 @@ impl Input {
         stylus.speed = stylus.speed * 0.6 + moved * 0.4;
         Some(Action::Drag(moved))
     }
-}
-
-fn direction(keys: KeyPad) -> Option<Direction> {
-    [
-        (KeyPad::UP, Direction::Up),
-        (KeyPad::DOWN, Direction::Down),
-        (KeyPad::LEFT, Direction::Left),
-        (KeyPad::RIGHT, Direction::Right),
-        (KeyPad::L, Direction::PageUp),
-        (KeyPad::R, Direction::PageDown),
-    ]
-    .into_iter()
-    .find_map(|(key, direction)| keys.intersects(key).then_some(direction))
 }

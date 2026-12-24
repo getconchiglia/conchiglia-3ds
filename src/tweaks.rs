@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use conchiglia_core::store;
+use conchiglia_core::{slots, store};
 use serde::{Deserialize, Serialize};
 
 use crate::config::DIR;
@@ -120,6 +120,10 @@ impl Keys {
 /// What the user can choose for a game, in the order it is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
+    /// Has a list of its own.
+    SaveSlot,
+    /// Not a setting: shares the saves of the game now.
+    Sync,
     Language,
     Region,
     DsiMode,
@@ -127,17 +131,18 @@ pub enum Row {
     BoostVram,
     CardReadDma,
     AsyncCardRead,
-    SaveSlot,
     /// Has a list of its own.
     Keys,
     Widescreen,
     /// Has a list of its own.
     Cheats,
-    /// Makes everything automatic.
+    /// Makes everything else automatic.
     Reset,
 }
 
-const ROWS: [Row; 12] = [
+const ROWS: [Row; 13] = [
+    Row::SaveSlot,
+    Row::Sync,
     Row::Language,
     Row::Region,
     Row::DsiMode,
@@ -145,7 +150,6 @@ const ROWS: [Row; 12] = [
     Row::BoostVram,
     Row::CardReadDma,
     Row::AsyncCardRead,
-    Row::SaveSlot,
     Row::Keys,
     Row::Widescreen,
     Row::Cheats,
@@ -155,12 +159,16 @@ const ROWS: [Row; 12] = [
 /// What can be chosen for a game. Downloadable ones need the DSi mode and have
 /// saves of another kind.
 pub fn rows(dsiware: bool) -> Vec<Row> {
-    let fixed = [Row::DsiMode, Row::BoostCpu, Row::BoostVram, Row::SaveSlot];
+    let fixed = [
+        Row::SaveSlot,
+        Row::Sync,
+        Row::DsiMode,
+        Row::BoostCpu,
+        Row::BoostVram,
+    ];
     let shown = ROWS.into_iter();
     shown.filter(|r| !dsiware || !fixed.contains(r)).collect()
 }
-
-const SAVE_SLOTS: u8 = 10;
 
 /// The settings of a game. `None` is automatic.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -225,14 +233,13 @@ impl Tweaks {
                 let all = [AsyncRead::Minimal, AsyncRead::Full, AsyncRead::Off];
                 self.async_card_read = next(self.async_card_read, &all);
             }
-            Row::SaveSlot => self.save_slot = (self.save_slot + 1) % SAVE_SLOTS,
             Row::Widescreen => self.widescreen = !self.widescreen,
-            Row::Keys | Row::Cheats => {}
+            Row::SaveSlot | Row::Sync | Row::Keys | Row::Cheats => {}
             Row::Reset => {
                 // Those are chosen elsewhere.
-                let cheats = std::mem::take(&mut self.cheats);
                 *self = Self {
-                    cheats,
+                    save_slot: self.save_slot,
+                    cheats: std::mem::take(&mut self.cheats),
                     ..Self::default()
                 };
             }
@@ -276,13 +283,9 @@ impl Tweaks {
         overrides
     }
 
-    /// The save file of the chosen slot, or `None` for the usual one. The names
-    /// are those other launchers use, which keep them all in `saves`.
+    /// The save file of the chosen slot, or `None` for the usual one.
     pub fn slot_file(&self, rom: &Path) -> Option<PathBuf> {
-        let slot = self.save_slot.min(SAVE_SLOTS - 1);
-        let file = rom.with_extension(format!("sav{slot}"));
-        let name = file.file_name().filter(|_| slot > 0)?;
-        Some(rom.with_file_name("saves").join(name))
+        slots::file(rom, self.save_slot.min(slots::SLOTS - 1))
     }
 }
 
@@ -351,6 +354,7 @@ mod tests {
         }
         tweaks.keys.cycle(0);
         tweaks.cheats = vec![7];
+        tweaks.save_slot = 2;
         all.set("ABCD-1234".to_owned(), tweaks.clone());
         all.set("EFGH-5678".to_owned(), Tweaks::default());
         all.save(card.path()).unwrap();
@@ -359,8 +363,9 @@ mod tests {
         assert_eq!(read.0.len(), 1);
 
         tweaks.cycle(Row::Reset, false);
-        assert_eq!(tweaks.cheats, [7]);
+        assert_eq!((tweaks.save_slot, &*tweaks.cheats), (2, &[7][..]));
         tweaks.cheats.clear();
+        tweaks.save_slot = 0;
         all.set("ABCD-1234".to_owned(), tweaks);
         assert!(all.0.is_empty());
 
@@ -385,7 +390,6 @@ mod tests {
             (Row::BoostVram, false, 3),
             (Row::CardReadDma, false, 3),
             (Row::AsyncCardRead, false, 4),
-            (Row::SaveSlot, false, 10),
             (Row::Widescreen, false, 2),
         ] {
             let mut tweaks = Tweaks::default();
@@ -482,7 +486,7 @@ mod tests {
 
     #[test]
     fn downloadable_games_have_fewer_settings() {
-        assert_eq!(rows(false).len(), 12);
+        assert_eq!(rows(false).len(), 13);
         let rows = rows(true);
         assert_eq!(rows.len(), 8);
         assert!(rows.contains(&Row::Cheats) && !rows.contains(&Row::SaveSlot));

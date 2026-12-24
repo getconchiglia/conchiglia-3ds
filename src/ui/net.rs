@@ -6,9 +6,12 @@
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::FromRawFd;
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a connection may seem ready and not there yet.
+const SETTLED: Duration = Duration::from_millis(300);
 
 // From the headers of libctru.
 const AF_INET: u16 = 2;
@@ -20,6 +23,8 @@ const POLLHUP: i32 = 0x04;
 const POLLERR: i32 = 0x08;
 const POLLOUT: i32 = 0x10;
 const EINPROGRESS: i32 = 119;
+const EALREADY: i32 = 120;
+const EISCONN: i32 = 127;
 
 #[repr(C)]
 struct Address {
@@ -62,20 +67,36 @@ pub fn open(address: SocketAddr) -> io::Result<TcpStream> {
         let stream = TcpStream::from_raw_fd(fd);
         let mut on = 1;
         check(ioctl(fd, FIONBIO, &raw mut on))?;
-        if let Err(error) = check(connect(fd, &address, size_of::<Address>() as u32)) {
-            let going_on = error.raw_os_error() == Some(EINPROGRESS)
-                || error.kind() == io::ErrorKind::WouldBlock;
-            if !going_on {
-                return Err(error);
-            }
-            wait(fd)?;
+        if !try_connect(fd, &address)? {
+            wait(fd, &address)?;
         }
         Ok(stream)
     }
 }
 
+/// Returns false if the connection is not there yet. Then calling it again tells how it is
+/// going.
+fn try_connect(fd: i32, address: &Address) -> io::Result<bool> {
+    // SAFETY: the length is that of the address.
+    match check(unsafe { connect(fd, address, size_of::<Address>() as u32) }) {
+        Ok(_) => Ok(true),
+        Err(error) => match error.raw_os_error() {
+            Some(EISCONN) => Ok(true),
+            Some(EINPROGRESS | EALREADY) => Ok(false),
+            _ if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            _ => Err(error),
+        },
+    }
+}
+
 /// Until the connection is there.
-fn wait(fd: i32) -> io::Result<()> {
+fn wait(fd: i32, address: &Address) -> io::Result<()> {
+    // The console gives its own numbers here, always negative.
+    const REFUSED: i32 = -14;
+    const NO_HOST: i32 = -23;
+    const IN_PROGRESS: i32 = -26;
+    const NO_NETWORK: i32 = -40;
+    const TIMED_OUT: i32 = -76;
     let start = Instant::now();
     loop {
         let mut state = Poll {
@@ -89,12 +110,23 @@ fn wait(fd: i32) -> io::Result<()> {
             let (mut error, mut len) = (0, size_of::<i32>() as u32);
             // SAFETY: the length is that of the value.
             check(unsafe { getsockopt(fd, SOL_SOCKET, SO_ERROR, &mut error, &mut len) })?;
-            return match error {
-                0 if state.revents & POLLOUT != 0 => Ok(()),
-                0 => Err(io::ErrorKind::ConnectionRefused.into()),
-                // The console may give its own numbers, always negative.
-                error => Err(io::Error::other(format!("error {error}"))),
-            };
+            let writable = state.revents & (POLLOUT | POLLERR | POLLHUP) == POLLOUT;
+            match error {
+                0 if state.revents & POLLOUT != 0 => return Ok(()),
+                // It may still say so when the connection is there. Connecting again tells, and
+                // if it does not either, sending will.
+                IN_PROGRESS => match try_connect(fd, address) {
+                    Ok(true) => return Ok(()),
+                    _ if writable && start.elapsed() > SETTLED => return Ok(()),
+                    Err(error) if !writable => return Err(error),
+                    _ => sleep(Duration::from_millis(20)),
+                },
+                0 | REFUSED => return Err(io::ErrorKind::ConnectionRefused.into()),
+                NO_HOST => return Err(io::ErrorKind::HostUnreachable.into()),
+                NO_NETWORK => return Err(io::ErrorKind::NetworkUnreachable.into()),
+                TIMED_OUT => return Err(io::ErrorKind::TimedOut.into()),
+                error => return Err(io::Error::other(format!("error {error}"))),
+            }
         }
         if start.elapsed() > TIMEOUT {
             return Err(io::ErrorKind::TimedOut.into());
