@@ -84,6 +84,11 @@ that exact version of the game are shown. They come from the first of these that
 
 The database of the server can be replaced on its web page, under **Account**.
 
+The upper screen shows the description of the selected cheat, when the database has one, and
+the buttons to press during the game. Those are read from the codes, so they are there even
+when the description does not mention them. A cheat with several combinations usually turns on
+with one and off with another.
+
 ## Wide screen
 
 Some games can fill the whole upper screen. It takes three things, which are not included:

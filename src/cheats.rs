@@ -30,6 +30,25 @@ const DSIWARE_MAX_LEN: usize = 0x2800;
 const OUTPUT: &str = "_nds/nds-bootstrap/cheatData.bin";
 const END: u32 = 0xCF00_0000;
 
+/// Codes that are wrong in the databases, by the [`name`] of the game: what they have, and
+/// what it should be.
+///
+/// All shiny: the code has to remove a branch from the function that tells which ones are.
+/// For these two Italian games the databases have its address in the French, German and
+/// Spanish ones, where they have other instructions, so nothing happens.
+const MISTAKES: [(&str, [u32; 2], [u32; 2]); 2] = [
+    (
+        "ADAI-E553818E",
+        [0x1206_8B22, 0x46C0],
+        [0x1206_8B02, 0x46C0],
+    ),
+    (
+        "APAI-8F21639A",
+        [0x1206_8B22, 0x46C0],
+        [0x1206_8B02, 0x46C0],
+    ),
+];
+
 const MAGIC: &[u8] = b"R4 CheatCode";
 const INDEX: u64 = 0x100;
 /// Code of the game, checksum of its header, position of its section.
@@ -79,17 +98,18 @@ pub fn find(
     {
         return Ok(Some((cheats, Source::Card)));
     }
-    let section = match fs::read(sent(root, &name(rom)?)) {
+    let name = name(rom)?;
+    let section = match fs::read(sent(root, &name)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         section => section?,
     };
-    Ok(Some((read(&section)?, Source::Cloud)))
+    Ok(Some((read(&section, &name)?, Source::Cloud)))
 }
 
 /// Keeps what the server has sent for a game, by its [`name`]. `None` if there is nothing
 /// in it.
 pub fn keep(root: &Path, name: &str, section: &[u8]) -> io::Result<Option<Cheats>> {
-    let cheats = read(section)?;
+    let cheats = read(section, name)?;
     if cheats.entries.is_empty() {
         return Ok(None);
     }
@@ -109,6 +129,10 @@ fn sent(root: &Path, name: &str) -> PathBuf {
 /// What the server calls the game in the file `rom`: `ABCE-1A2B3C4D`.
 pub fn name(rom: &Path) -> io::Result<String> {
     let (code, checksum) = key(rom)?;
+    Ok(name_of(code, checksum))
+}
+
+fn name_of(code: [u8; 4], checksum: u32) -> String {
     // Real games have nothing else in it, and it becomes the name of a file.
     let code = code.map(|c| {
         if c.is_ascii_alphanumeric() {
@@ -117,7 +141,7 @@ pub fn name(rom: &Path) -> io::Result<String> {
             '_'
         }
     });
-    Ok(format!("{}-{checksum:08X}", String::from_iter(code)))
+    format!("{}-{checksum:08X}", String::from_iter(code))
 }
 
 /// Code of the game and checksum of its header.
@@ -128,8 +152,11 @@ fn key(rom: &Path) -> io::Result<([u8; 4], u32)> {
     Ok((code, checksum(&header)))
 }
 
-fn read(section: &[u8]) -> io::Result<Cheats> {
-    parse(section).ok_or_else(|| damaged("damaged cheats"))
+/// The section of the game with this [`name`].
+fn read(section: &[u8], name: &str) -> io::Result<Cheats> {
+    let mut cheats = parse(section).ok_or_else(|| damaged("damaged cheats"))?;
+    cheats.correct(name);
+    Ok(cheats)
 }
 
 /// The cheats of one game, in the order of the database.
@@ -167,6 +194,139 @@ pub struct Cheat {
     pub enabled: bool,
 }
 
+/// Buttons to hold together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Combo(u16);
+
+impl Combo {
+    /// Each with its bit, which is the one of the register for all but X and Y.
+    const BUTTONS: [(&str, u16); 12] = [
+        ("L", 1 << 9),
+        ("R", 1 << 8),
+        ("UP", 1 << 6),
+        ("DOWN", 1 << 7),
+        ("LEFT", 1 << 5),
+        ("RIGHT", 1 << 4),
+        ("START", 1 << 3),
+        ("SELECT", 1 << 2),
+        ("A", 1),
+        ("B", 1 << 1),
+        ("X", 1 << 10),
+        ("Y", 1 << 11),
+    ];
+
+    pub fn buttons(self) -> impl Iterator<Item = &'static str> {
+        let held = Self::BUTTONS.into_iter().filter(move |b| self.0 & b.1 != 0);
+        held.map(|b| b.0)
+    }
+}
+
+/// What makes a cheat act during the game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    /// Nothing: it acts by itself.
+    None,
+    /// Any of these. More than one often means that some turn it off again.
+    Combos(Vec<Combo>),
+    /// Buttons, but in a way that its codes do not tell.
+    Unknown,
+}
+
+impl Cheat {
+    /// Read from the codes, since most cheats with buttons have nothing about them in
+    /// their note.
+    pub fn trigger(&self) -> Trigger {
+        let mut combos = Vec::new();
+        let mut reads_buttons = false;
+        // What must be held for each condition still open. They can be one in another.
+        let mut open: Vec<u16> = Vec::new();
+        let mut before_loop = 0;
+        let mut codes = self.codes.as_chunks().0.iter();
+        while let Some(&[code, value]) = codes.next() {
+            let acts = match (code >> 28, code >> 24) {
+                (3..=10, _) => {
+                    let held = held(code, value);
+                    reads_buttons |= held.is_some();
+                    open.push(held.unwrap_or(0));
+                    false
+                }
+                // Every so many frames.
+                (_, 0xC5) => {
+                    open.push(0);
+                    false
+                }
+                (_, 0xC0) => {
+                    before_loop = open.len();
+                    false
+                }
+                (_, 0xD0) => {
+                    open.pop();
+                    false
+                }
+                (_, 0xD1) => {
+                    open.truncate(before_loop);
+                    false
+                }
+                (_, 0xD2) => {
+                    open.clear();
+                    before_loop = 0;
+                    false
+                }
+                // These only prepare what the next ones do.
+                (0xB, _) | (_, 0xC4 | 0xD3..=0xD5 | 0xD9..=0xDC) => false,
+                _ => true,
+            };
+            // What follows some codes is data and not other codes.
+            let data = match (code >> 28, code >> 24) {
+                (0xE, _) | (_, 0xC2) => value,
+                (_, 0xC1) => code & 7,
+                _ => 0,
+            };
+            for _ in 0..data.div_ceil(8) {
+                if codes.next().is_none() {
+                    break;
+                }
+            }
+            let combo = Combo(open.iter().fold(0, |all, held| all | held));
+            if acts && combo.0 != 0 && !combos.contains(&combo) {
+                combos.push(combo);
+            }
+        }
+        let says_so = |text: &str| {
+            let text = text.to_lowercase();
+            text.contains("press") || text.contains("hold")
+        };
+        if !combos.is_empty() {
+            Trigger::Combos(combos)
+        } else if reads_buttons || says_so(&self.name) || says_so(&self.note) {
+            Trigger::Unknown
+        } else {
+            Trigger::None
+        }
+    }
+}
+
+/// The buttons that a condition wants held, as in [`Combo`]: none if it is about buttons in
+/// another way. `None` if it is not about buttons.
+fn held(code: u32, value: u32) -> Option<u16> {
+    // A bit is 0 while its button is held.
+    let place: fn(u16) -> u16 = match code & 0x0FFF_FFFF {
+        0x0400_0130 => |bits| bits & 0x3FF,
+        // X and Y have a register of their own, and a copy where games can read it.
+        0x0400_0136 => |bits| (bits & 3) << 10,
+        0x027F_FFA8 => |bits| bits & 0xC00,
+        _ => return None,
+    };
+    let (ignored, wanted) = ((value >> 16) as u16, value as u16);
+    let compared = !ignored;
+    Some(place(match code >> 28 {
+        9 => compared & !wanted,
+        // "Not equal": the opposite, which is only sure for a single button.
+        0xA if compared.is_power_of_two() => compared & wanted,
+        _ => 0,
+    }))
+}
+
 impl Cheats {
     /// Looks in `database` for the cheats of the game in the file `rom`. `None` if
     /// it is not there: another version of the same game does not count, since
@@ -178,7 +338,29 @@ impl Cheats {
         key[4..].copy_from_slice(&checksum.to_le_bytes());
 
         let mut file = File::open(database)?;
-        section(&mut file, key)?.map(|s| read(&s)).transpose()
+        let name = name_of(code, checksum);
+        section(&mut file, key)?
+            .map(|s| read(&s, &name))
+            .transpose()
+    }
+
+    /// Puts right the [`MISTAKES`] about the game `name`. The identifiers stay those of the
+    /// wrong codes, so a cheat that was already on stays on.
+    fn correct(&mut self, name: &str) {
+        let mistakes = MISTAKES.iter().filter(|m| m.0 == name);
+        for (_, wrong, right) in mistakes {
+            let cheats = self.entries.iter_mut().flat_map(|entry| match entry {
+                Entry::Folder(folder) => folder.cheats.as_mut_slice(),
+                Entry::Cheat(cheat) => std::slice::from_mut(cheat),
+            });
+            for cheat in cheats {
+                for code in cheat.codes.as_chunks_mut().0 {
+                    if code == wrong {
+                        *code = *right;
+                    }
+                }
+            }
+        }
     }
 
     /// The cheats that the database has on, to start from the choices made
@@ -666,6 +848,101 @@ mod tests {
         assert_eq!(find(), Some((cheats, Source::Cloud)));
         fs::write(&file, data_base(&[(key, &mine)])).unwrap();
         assert_eq!(find(), Some((parse(&mine).unwrap(), Source::Card)));
+    }
+
+    #[test]
+    fn corrects_known_mistakes() {
+        let (game_name, wrong, right) = MISTAKES[1];
+        let other = [0x0200_0000, 1];
+        let section = game(
+            3,
+            &[
+                item(true, b"Loose", &[wrong, other].concat()),
+                folder(false, b"Codes", &[item(true, b"Inside", &wrong)]),
+            ],
+        );
+        let before = parse(&section).unwrap();
+        let after = read(&section, game_name).unwrap();
+        let selected = after.enabled();
+        assert_eq!(selected, before.enabled(), "still on");
+        assert_eq!(after.codes(&selected), [right, other, right].concat());
+        // The same code is right for others.
+        assert_eq!(read(&section, "APAF-C89A40B6").unwrap(), before);
+
+        // Both from the server and from a card.
+        let card = tempfile::tempdir().unwrap();
+        let kept = keep(card.path(), game_name, &section).unwrap();
+        assert_eq!(kept, Some(after));
+    }
+
+    #[test]
+    fn tells_the_buttons() {
+        const WRITE: [u32; 2] = [0x0200_0000, 1];
+        const END_IF: [u32; 2] = [0xD000_0000, 0];
+        const END: [u32; 2] = [0xD200_0000, 0];
+        let trigger = |note: &str, codes: &[[u32; 2]]| {
+            let cheat = Cheat {
+                id: 0,
+                name: String::new(),
+                note: note.to_owned(),
+                codes: codes.concat(),
+                enabled: false,
+            };
+            match cheat.trigger() {
+                Trigger::Combos(combos) => {
+                    let combos = combos.iter().map(|c| Vec::from_iter(c.buttons()).join("+"));
+                    Vec::from_iter(combos).join(" / ")
+                }
+                other => format!("{other:?}"),
+            }
+        };
+        let when = |value| [0x9400_0130, value];
+
+        assert_eq!(trigger("", &[WRITE]), "None");
+        assert_eq!(trigger("Press L", &[WRITE]), "Unknown");
+        for (value, buttons) in [
+            (0xFFFB_0000, "SELECT"),
+            (0xFCF7_0000, "L+R+START"),
+            (0xFFFE_0000, "A"),
+            (0xFFAF_0000, "UP+RIGHT"),
+            // L must not be held.
+            (0xFCFD_0200, "R+B"),
+            // Everything is compared.
+            (0x0000_03F7, "START"),
+        ] {
+            assert_eq!(trigger("", &[when(value), WRITE, END]), buttons);
+        }
+        let x = [0x9400_0136, 0xFC7E_0000];
+        let y = [0x927F_FFA8, 0xF7FF_0000];
+        assert_eq!(trigger("", &[x, WRITE, END, y, WRITE]), "X / Y");
+
+        // One in another, and one after another.
+        let (l, r) = (when(0xFDFF_0000), when(0xFEFF_0000));
+        let codes = [l, x, WRITE, END_IF, END_IF, r, WRITE, END, WRITE];
+        assert_eq!(trigger("", &codes), "L+X / R");
+        let codes = [l, WRITE, END, l, WRITE, WRITE, END];
+        assert_eq!(trigger("", &codes), "L", "only once");
+        // Other conditions do not count, but they close as the others do.
+        let memory = [0x5200_0000, 7];
+        let codes = [memory, l, END_IF, WRITE, END];
+        assert_eq!(trigger("", &codes), "Unknown");
+        assert_eq!(trigger("", &[memory, WRITE, END]), "None");
+        let repeat = [0xC000_0000, 4];
+        let codes = [r, repeat, l, WRITE, [0xD100_0000, 0], WRITE, END];
+        assert_eq!(trigger("", &codes), "L+R / R");
+
+        // While it is not held, and while it is, said in reverse.
+        let not = |value| [0xA400_0130, value];
+        assert_eq!(trigger("", &[not(0xFDFF_0000), WRITE, END]), "Unknown");
+        assert_eq!(trigger("", &[not(0xFDFF_0200), WRITE, END]), "L");
+        assert_eq!(trigger("", &[not(0xFFFC_0003), WRITE, END]), "Unknown");
+
+        // Data that looks like a condition.
+        for data in [[0xE200_0000, 9], [0xC200_0000, 16]] {
+            let codes = [data, l, r, WRITE];
+            assert_eq!(trigger("", &codes), "None");
+        }
+        assert_eq!(trigger("", &[[0xE200_0000, u32::MAX], l]), "None");
     }
 
     #[test]

@@ -27,9 +27,9 @@ projects:
 
 ## Status
 
-The project is young. Starting DS games and save sync, over both HTTP and HTTPS, have been
-tried on a console. These features have only been tested on a computer so far, and reports
-are welcome: DSi games from the online shop, homebrew, cheats, and wide screen.
+The project is young. Starting DS games, cheats, and save sync over both HTTP and HTTPS have
+been tried on a console. These features have only been tested on a computer so far, and
+reports are welcome: DSi games from the online shop, homebrew, and wide screen.
 
 ## Installation
 

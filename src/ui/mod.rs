@@ -32,7 +32,7 @@ use ctru::services::soc::Soc;
 use conchiglia_3ds::address;
 use conchiglia_3ds::bootstrap::{self, Package, Title};
 use conchiglia_3ds::browser::{Browser, on_card};
-use conchiglia_3ds::cheats::{self, Cheats, Entry, Source, WriteError};
+use conchiglia_3ds::cheats::{self, Cheats, Combo, Entry, Source, Trigger, WriteError};
 use conchiglia_3ds::cloud::{self, Shared};
 use conchiglia_3ds::compat::{Compat, Table};
 use conchiglia_3ds::config::{self, Config, copies_folder, index_file, stats_file};
@@ -296,6 +296,37 @@ impl CheatList {
             }),
         }
     }
+
+    /// What there is to say about a row. `None` for a folder without a note.
+    fn about(&self, index: usize) -> Option<About<'_>> {
+        Some(match self.entry(index)? {
+            CheatRow::Folder(folder) if folder.note.is_empty() => return None,
+            CheatRow::Folder(folder) => About {
+                name: &folder.name,
+                notes: [&folder.note, ""],
+                trigger: None,
+            },
+            CheatRow::Cheat(cheat) => {
+                let folder = match self.folder.map(|at| &self.cheats.entries[at]) {
+                    Some(Entry::Folder(folder)) if folder.note != cheat.note => &folder.note,
+                    _ => "",
+                };
+                About {
+                    name: &cheat.name,
+                    notes: [&cheat.note, folder],
+                    trigger: Some(cheat.trigger()),
+                }
+            }
+        })
+    }
+}
+
+/// A cheat, or a folder of them, on the upper screen.
+struct About<'a> {
+    name: &'a str,
+    /// Its own and the one of its folder. Either may be empty.
+    notes: [&'a str; 2],
+    trigger: Option<Trigger>,
 }
 
 enum CheatRow<'a> {
@@ -466,7 +497,7 @@ struct App<'a> {
     covers: CoverReader,
     battery: Option<Battery>,
     battery_read: Instant,
-    /// Frames since the selected game changed.
+    /// Frames since the selected game or cheat changed.
     still: u32,
     glow: [f32; 3],
     started: Instant,
@@ -791,7 +822,7 @@ impl<'a> App<'a> {
             return;
         }
         self.place().select(grid, index);
-        if matches!(self.view, View::Games) {
+        if matches!(self.view, View::Games | View::Cheats(_)) {
             self.still = 0;
         }
         self.play(Sound::Move);
@@ -860,6 +891,7 @@ impl<'a> App<'a> {
                     && let Some(folder) = list.folder.take()
                 {
                     self.list = Place::default();
+                    self.still = 0;
                     self.select_at_once(folder);
                 } else if direct {
                     self.show(View::Games);
@@ -1522,6 +1554,7 @@ impl<'a> App<'a> {
         match found {
             Ok((cheats, source)) => {
                 self.play(Sound::Open);
+                self.still = 0;
                 self.show(View::Cheats(CheatList {
                     cheats,
                     source,
@@ -1588,6 +1621,7 @@ impl<'a> App<'a> {
             Some(CheatRow::Folder(folder)) if !folder.cheats.is_empty() => {
                 list.folder = Some(index);
                 self.list = Place::default();
+                self.still = 0;
                 return self.play(Sound::Open);
             }
             _ => return,
@@ -2081,6 +2115,9 @@ impl<'a> App<'a> {
             View::Cloud if matches!(CLOUD_ROWS[self.list.selected], CloudRow::Method) => {
                 self.draw_methods(x + 22.0, y + 16.0);
             }
+            View::Cheats(list) if let Some(about) = list.about(self.list.selected) => {
+                self.draw_about(&about, x, y);
+            }
             // The settings do not hide the game: it is still there behind them.
             _ => match self.library.games.get(self.games.selected) {
                 Some(game) => self.draw_game(game, x, y),
@@ -2128,6 +2165,99 @@ impl<'a> App<'a> {
         if deletes {
             let left = 382.0 - self.hint_width("SELECT", text.delete);
             self.draw_hint("SELECT", text.delete, left, FOOTER_MIDDLE);
+        }
+    }
+
+    /// What a cheat does and the buttons it wants. Notes too long for the panel are shown
+    /// one page after another.
+    fn draw_about(&self, about: &About, x: f32, y: f32) {
+        /// Frames for each page, enough to read it.
+        const TURN: usize = 8 * 60;
+        const NAME_GAP: f32 = 6.0;
+        /// Far more than any note, and different for each font as [`Self::lines`] wants.
+        const MOST: usize = 15;
+        let width = PANEL.0 - 44.0;
+        let (x, top, bottom) = (x + 22.0, y + 16.0, y + PANEL.1 - 14.0);
+        let is_short = self.canvas.width(Font::Title, about.name) <= width;
+        let (font, max, color) = if is_short {
+            (Font::Title, 1, TEXT)
+        } else {
+            (Font::Body, 2, PEACH)
+        };
+        let y = self.paragraph(font, x, top, width, max, color, about.name) + NAME_GAP;
+
+        let middle = bottom - Font::Body.line() / 2.0;
+        let room = middle - Font::Body.line() / 2.0 - NAME_GAP - y;
+        let lines_in = |font: Font| {
+            let notes = about.notes.into_iter().filter(|note| !note.is_empty());
+            let lines = notes.map(|note| self.lines(font, note, width, MOST));
+            let lines: Vec<String> = lines.flat_map(|lines| lines.to_vec()).collect();
+            ((room / font.line()) as usize, lines)
+        };
+        let mut font = Font::Body;
+        let (mut fit, mut lines) = lines_in(font);
+        if lines.len() > fit {
+            font = Font::Small;
+            (fit, lines) = lines_in(font);
+        }
+        let pages = lines.len().div_ceil(fit).max(1);
+        let page = self.still as usize / TURN % pages;
+        for (i, line) in lines.iter().skip(page * fit).take(fit).enumerate() {
+            let y = y + i as f32 * font.line();
+            self.canvas.text(font, x, y, TEXT, Align::Left, line);
+        }
+
+        let mut right = x + width;
+        if pages > 1 {
+            let count = format!("{} / {pages}", page + 1);
+            self.canvas
+                .label(Font::Small, right, middle, MUTED, Align::Right, &count);
+            right -= self.canvas.width(Font::Small, &count) + 12.0;
+        }
+        match &about.trigger {
+            Some(Trigger::None) => {
+                let alone = self.text().cheats_alone;
+                self.canvas
+                    .label(Font::Body, x, middle, MUTED, Align::Left, alone);
+            }
+            Some(Trigger::Combos(combos)) => self.draw_combos(combos, x, right, middle),
+            Some(Trigger::Unknown) | None => {}
+        }
+    }
+
+    /// The buttons to hold, up to `right`. An ellipsis stands for those that do not fit.
+    fn draw_combos(&self, combos: &[Combo], x: f32, right: f32, middle: f32) {
+        let write = |x: f32, color, text: &str| {
+            self.canvas
+                .label(Font::Body, x, middle, color, Align::Left, text);
+            self.canvas.width(Font::Body, text)
+        };
+        let mut x = x + write(x, MUTED, self.text().buttons) + 12.0;
+        const BETWEEN: f32 = 5.0;
+        let [plus, or, more] = ["+", "/", "…"].map(|sign| self.canvas.width(Font::Body, sign));
+        for (i, combo) in combos.iter().enumerate() {
+            let buttons = Vec::from_iter(combo.buttons());
+            let keys: f32 = buttons.iter().map(|key| Self::key_width(key)).sum();
+            let width = keys + (buttons.len() - 1) as f32 * (plus + 2.0 * BETWEEN);
+            let is_last = i + 1 == combos.len();
+            let after = if is_last {
+                0.0
+            } else {
+                or + more + 4.0 * BETWEEN
+            };
+            if x + width + after > right {
+                write(x, MUTED, "…");
+                return;
+            }
+            for (i, key) in buttons.into_iter().enumerate() {
+                if i > 0 {
+                    x += BETWEEN + write(x + BETWEEN, MUTED, "+") + BETWEEN;
+                }
+                x += self.draw_button(KEY_COLOR, key, x, middle);
+            }
+            if !is_last {
+                x += 2.0 * BETWEEN + write(x + 2.0 * BETWEEN, MUTED, "/") + 2.0 * BETWEEN;
+            }
         }
     }
 
@@ -3074,6 +3204,8 @@ impl<'a> App<'a> {
             "Y" => "\u{E0A3}",
             "UP" => "\u{E0B9}",
             "DOWN" => "\u{E0BA}",
+            "LEFT" => "\u{E0BB}",
+            "RIGHT" => "\u{E0BC}",
             "SIDES" => "\u{E0BB}\u{E0BC}",
             "L" => "\u{E0C0}",
             "R" => "\u{E0C1}",
@@ -3097,6 +3229,14 @@ impl<'a> App<'a> {
     }
 
     fn draw_hint_in(&self, light: Color, key: &str, label: &str, x: f32, middle: f32) {
+        let x = x.round();
+        let x = x + self.draw_button(light, key, x, middle) + 6.0;
+        self.canvas
+            .label(Font::Body, x, middle, TEXT, Align::Left, label);
+    }
+
+    /// Returns its width.
+    fn draw_button(&self, light: Color, key: &str, x: f32, middle: f32) -> f32 {
         let width = Self::key_width(key);
         let x = x.round();
         if let Some(symbol) = Self::symbol(key) {
@@ -3112,9 +3252,7 @@ impl<'a> App<'a> {
             let (x, y) = (x + width / 2.0, y + height / 2.0 - Font::Small.middle());
             self.canvas.text(Font::Small, x, y, ink, Align::Center, key);
         }
-        let x = x + width + 6.0;
-        self.canvas
-            .label(Font::Body, x, middle, TEXT, Align::Left, label);
+        width
     }
 
     /// Shows the games as they are found.
