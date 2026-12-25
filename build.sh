@@ -7,6 +7,10 @@ export DEVKITARM="${DEVKITARM:-$DEVKITPRO/devkitARM}"
 tools="$DEVKITPRO/tools/bin"
 export PATH="$DEVKITARM/bin:$tools:$PWD/build/tools:$PATH"
 target=armv6k-nintendo-3ds
+# For the parts in C of the library for HTTPS, as devkitPro builds its own.
+export CC_armv6k_nintendo_3ds=arm-none-eabi-gcc
+export AR_armv6k_nintendo_3ds=arm-none-eabi-ar
+export CFLAGS_armv6k_nintendo_3ds="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -fno-pic"
 
 cargo build --release --target "$target" -Z build-std=std,panic_abort "$@"
 

@@ -41,6 +41,9 @@ pub struct Config {
     pub cheats: Option<PathBuf>,
     /// Where the saves are shared with other devices.
     pub cloud: Account,
+    /// The address of the same server with HTTPS if that one has HTTP, or the other way
+    /// round: see [`crate::address`].
+    pub other_server: String,
 }
 
 impl Default for Config {
@@ -53,6 +56,7 @@ impl Default for Config {
             homebrew: false,
             cheats: None,
             cloud: Account::default(),
+            other_server: String::new(),
         }
     }
 }
@@ -149,6 +153,7 @@ mod tests {
                 user: "ada".into(),
                 token: "abcd".into(),
             },
+            other_server: "https://192.168.1.5".into(),
         };
         config.save(card.path()).unwrap();
         config.save(card.path()).unwrap();

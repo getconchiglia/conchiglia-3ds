@@ -111,6 +111,18 @@ Saves can be shared with other consoles and with
 
 The server, the user and the token can also be typed.
 
+**Connection**, in the same place, chooses between two ways to reach the server. The QR code
+already sets the right one, and A changes it:
+
+| Connection | When to use it |
+| --- | --- |
+| HTTP | It is faster, and right for a server in the same home. On the way the saves can be read, but not changed |
+| HTTPS | It is safer, but slower. Nobody can read the saves on the way either. The certificate of the server has to come from a public authority, and the date of the console has to be right |
+
+The launcher remembers the address used with each of the two. Without a port, it uses 8766 for
+HTTP and 443 for HTTPS. If a proxy in front of the server answers over HTTP too, its port is
+usually 80, to write as in `saves.example.com:80`.
+
 All saves are synchronized when the launcher opens. The console does not come back here
 after a game, so **open the launcher after playing** to send the new save. "Synchronize this
 game", in the settings of a game, does it for that game only, and so do L and X together on

@@ -46,6 +46,9 @@ It was made from files of [TWiLight Menu++](https://github.com/DS-Homebrew/TWiLi
 | --- | --- |
 | [ctru-rs](https://github.com/rust3ds/ctru-rs), libctru and citro2d, which give access to the console | Zlib |
 | [newlib](https://sourceware.org/newlib/), the C library of devkitPro | BSD and similar |
+| [rustls](https://github.com/rustls/rustls), for HTTPS | MIT, Apache 2.0 or ISC |
+| [ring](https://github.com/briansmith/ring), the cryptography it uses | Apache 2.0 and ISC |
+| [webpki-roots](https://github.com/rustls/webpki-roots), the certificate authorities that Mozilla trusts | CDLA Permissive 2.0 |
 
 The exact version of each Rust library is in [`Cargo.lock`](Cargo.lock), and its source and
 license are on [crates.io](https://crates.io). All have permissive licenses.

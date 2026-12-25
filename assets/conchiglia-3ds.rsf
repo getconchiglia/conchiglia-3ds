@@ -130,6 +130,8 @@ AccessControlInfo:
     - mcu::HWC
     - ndm:u
     - ns:s
+    # Random numbers, for HTTPS.
+    - ps:ps
     - ptm:u
     # To share the saves.
     - soc:U

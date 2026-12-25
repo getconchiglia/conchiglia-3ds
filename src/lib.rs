@@ -1,6 +1,7 @@
 //! The parts of the launcher that do not touch the console, so that they can be
 //! tested on a computer.
 
+pub mod address;
 pub mod bootstrap;
 pub mod browser;
 mod card;
@@ -19,5 +20,6 @@ pub mod picture;
 pub mod qr;
 pub mod saves;
 pub mod text;
+pub mod tls;
 pub mod tweaks;
 pub mod widescreen;

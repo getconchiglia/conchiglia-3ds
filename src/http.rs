@@ -2,15 +2,19 @@
 //!
 //! The usual ones need timeouts on sockets, which the console does not have, and
 //! would wait forever for a server that has gone away. This one never blocks, and
-//! keeps the time by itself. It only speaks plain HTTP.
+//! keeps the time by itself. Over HTTPS, [`tls`] does the rest.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use conchiglia_core::cloud::{MAX_BODY, Request, Response, SIGNATURE_HEADER, Transport};
+use rustls::ClientConfig;
+
+use crate::tls;
 
 /// How long nothing at all may arrive or leave.
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -23,36 +27,75 @@ const MAX_HEAD: usize = 16 * 1024;
 /// its own to do that.
 pub struct Http<C> {
     connect: C,
-    /// The last connection and its host, for the next request.
-    open: Cell<Option<(String, TcpStream)>>,
+    /// The last connection, for the next request.
+    open: Cell<Option<Open>>,
+    /// Whom to trust over HTTPS.
+    trust: OnceCell<Arc<ClientConfig>>,
 }
+
+/// A connection that the server keeps open, and where it leads.
+struct Open {
+    is_secure: bool,
+    host: String,
+    stream: Box<dyn Stream>,
+}
+
+impl Open {
+    fn leads_to(&self, address: &Address) -> bool {
+        (self.is_secure, &*self.host) == (address.is_secure, address.host)
+    }
+}
+
+/// Encrypted or not.
+trait Stream: Read + Write {}
+
+impl<S: Read + Write> Stream for S {}
 
 impl<C: Fn(SocketAddr) -> io::Result<TcpStream>> Http<C> {
     pub fn new(connect: C) -> Self {
         Self {
             connect,
             open: Cell::default(),
+            trust: OnceCell::new(),
         }
     }
 
-    fn connect(&self, host: &str) -> io::Result<TcpStream> {
+    fn connect(
+        &self,
+        &Address {
+            is_secure, host, ..
+        }: &Address,
+    ) -> io::Result<Box<dyn Stream>> {
         let address = if host.contains(':') {
             host.to_socket_addrs()
         } else {
-            (host, 80).to_socket_addrs()
+            (host, if is_secure { 443 } else { 80 }).to_socket_addrs()
         };
         // The console has no IPv6.
         let address = address?.find(SocketAddr::is_ipv4);
         let address = address.ok_or_else(|| io::Error::new(ErrorKind::NotFound, host))?;
         let stream = (self.connect)(address)?;
         stream.set_nonblocking(true)?;
-        Ok(stream)
+        if !is_secure {
+            return Ok(Box::new(stream));
+        }
+        let trust = self.trust.get_or_init(tls::public).clone();
+        Ok(Box::new(tls::open(trust, host, stream)?))
     }
 
     /// Keeps the connection open if the server does.
-    fn finish(&self, host: &str, stream: TcpStream, (response, goes_on): Answer) -> Response {
+    fn finish(
+        &self,
+        address: &Address,
+        stream: Box<dyn Stream>,
+        (response, goes_on): Answer,
+    ) -> Response {
         if goes_on {
-            self.open.set(Some((host.to_owned(), stream)));
+            self.open.set(Some(Open {
+                is_secure: address.is_secure,
+                host: address.host.to_owned(),
+                stream,
+            }));
         }
         response
     }
@@ -63,7 +106,8 @@ type Answer = (Response, bool);
 
 impl<C: Fn(SocketAddr) -> io::Result<TcpStream>> Transport for Http<C> {
     fn send(&self, request: &Request) -> io::Result<Response> {
-        let (host, path) = split(&request.url)?;
+        let address = split(&request.url)?;
+        let Address { host, path, .. } = address;
         let mut head = format!(
             "{} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n",
             request.method,
@@ -73,47 +117,64 @@ impl<C: Fn(SocketAddr) -> io::Result<TcpStream>> Transport for Http<C> {
             head += &format!("{name}: {value}\r\n");
         }
         head += "\r\n";
-        let open = self.open.take().filter(|(to, _)| to == host);
-        if let Some((_, mut stream)) = open {
+        let open = self.open.take().filter(|open| open.leads_to(&address));
+        if let Some(Open { mut stream, .. }) = open {
             match exchange(&mut stream, &head, request.body) {
-                Ok(answer) => return Ok(self.finish(host, stream, answer)),
+                Ok(answer) => return Ok(self.finish(&address, stream, answer)),
                 Err(error) if error.kind() == ErrorKind::TimedOut => return Err(error),
                 // The server may have closed it in the meantime. If it did what we asked
                 // all the same, it says so when it is asked again.
                 Err(_) => {}
             }
         }
-        let mut stream = self.connect(host)?;
+        let mut stream = self.connect(&address)?;
         let answer = exchange(&mut stream, &head, request.body)?;
-        Ok(self.finish(host, stream, answer))
+        Ok(self.finish(&address, stream, answer))
     }
 }
 
-fn exchange(stream: &mut TcpStream, head: &str, body: &[u8]) -> io::Result<Answer> {
+fn exchange(stream: &mut impl Stream, head: &str, body: &[u8]) -> io::Result<Answer> {
     // Together, if they are short: the network waits for more after a small piece.
     let (first, rest) = body.split_at(body.len().min(PIECE.saturating_sub(head.len())));
     write(stream, &[head.as_bytes(), first].concat())?;
     write(stream, rest)?;
+    // Encryption may still hold the end of it.
+    patiently(|| stream.flush().map(|()| 0))?;
     read(stream)
 }
 
-/// The host, with its port if there is one, and the path.
-fn split(url: &str) -> io::Result<(&str, &str)> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        let problem = "the console only supports http://";
-        io::Error::new(ErrorKind::Unsupported, problem)
-    })?;
+/// What an URL is made of.
+struct Address<'a> {
+    is_secure: bool,
+    /// With its port, if there is one.
+    host: &'a str,
+    path: &'a str,
+}
+
+fn split(url: &str) -> io::Result<Address<'_>> {
+    let (is_secure, rest) = match url.split_once("://") {
+        Some(("https", rest)) => (true, rest),
+        Some(("http", rest)) => (false, rest),
+        _ => {
+            let problem = "the address has to begin with http:// or https://";
+            return Err(io::Error::new(ErrorKind::Unsupported, problem));
+        }
+    };
     let at = rest.find('/').unwrap_or(rest.len());
     let (host, path) = rest.split_at(at);
     // They would end up in the request.
     if host.is_empty() || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return Err(io::Error::new(ErrorKind::InvalidInput, "wrong address"));
     }
-    Ok((host, if path.is_empty() { "/" } else { path }))
+    Ok(Address {
+        is_secure,
+        host,
+        path: if path.is_empty() { "/" } else { path },
+    })
 }
 
 /// Repeats what cannot be done yet.
-fn patiently(mut work: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+pub(crate) fn patiently(mut work: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
     let start = Instant::now();
     loop {
         match work() {
@@ -129,7 +190,7 @@ fn patiently(mut work: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
     }
 }
 
-fn write(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
+fn write(stream: &mut impl Write, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
         let piece = &data[..data.len().min(PIECE)];
         let sent = patiently(|| stream.write(piece))?;
@@ -245,6 +306,7 @@ fn find(data: &mut Vec<u8>, from: usize, end: &[u8], more: &mut More) -> io::Res
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     /// Sends a request to a server that gives this answer, and returns both.
@@ -370,7 +432,141 @@ mod tests {
         ] {
             assert!(exchange(answer.into(), b"").0.is_err(), "{answer}");
         }
-        assert!(split("https://a/b").is_err() && split("http://a b/").is_err());
-        assert_eq!(split("http://a:1").unwrap(), ("a:1", "/"));
+        for url in ["ftp://a/b", "a/b", "http://a b/", "https:///b"] {
+            assert!(split(url).is_err(), "{url}");
+        }
+        let parts = |url| split(url).map(|a| (a.is_secure, a.host, a.path)).unwrap();
+        assert_eq!(parts("http://a:1"), (false, "a:1", "/"));
+        assert_eq!(parts("https://a/b://c"), (true, "a", "/b://c"));
+    }
+
+    /// Asks a server with a certificate for `name`, valid until that year, for as many
+    /// answers of this size, and returns them with the number of connections.
+    fn over_tls(
+        (name, until): (&str, i32),
+        is_known: bool,
+        sizes: &[usize],
+    ) -> (Vec<io::Result<Vec<u8>>>, usize) {
+        let (server, client) = tls::tests::pair(name, until);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let server = thread::spawn(move || {
+            let mut connections = 0;
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                connections += 1;
+                let tls = rustls::ServerConnection::new(server.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(tls, stream.unwrap());
+                // Until the client goes away: each body comes back as it is.
+                let mut got = Vec::new();
+                let mut buffer = [0; 4096];
+                while let Ok(count @ 1..) = stream.read(&mut buffer) {
+                    got.extend_from_slice(&buffer[..count]);
+                    let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8(got[..at].to_vec()).unwrap();
+                    let len = head.split_once("Content-Length: ").unwrap().1;
+                    let len: usize = len.lines().next().unwrap().parse().unwrap();
+                    if got.len() < at + 4 + len {
+                        continue;
+                    }
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(&got[at + 4..]).unwrap();
+                    stream.flush().unwrap();
+                    got.clear();
+                }
+            }
+            connections
+        });
+        let http = Http::new(TcpStream::connect::<SocketAddr>);
+        if is_known {
+            http.trust.set(client).unwrap();
+        }
+        let answers = sizes.iter().map(|size| {
+            let body: Vec<u8> = (0..*size).map(|i| (i / 7) as u8).collect();
+            let request = Request {
+                method: "PUT",
+                url: format!("https://localhost:{port}/v2/a"),
+                headers: [("a", "1".into()), ("b", "2".into()), ("c", "3".into())],
+                body: &body,
+            };
+            let response = http.send(&request)?;
+            assert_eq!(response.body, body);
+            Ok(response.body)
+        });
+        let answers = answers.collect();
+        drop(http);
+        stop.store(true, Ordering::Relaxed);
+        TcpStream::connect(("127.0.0.1", port)).unwrap();
+        (answers, server.join().unwrap())
+    }
+
+    #[test]
+    fn speaks_https() {
+        // More than fits in the buffers of both sides, and the same connection for all.
+        let sizes = [0, 5, 3_000_000, 1];
+        let (answers, connections) = over_tls(("localhost", 2999), true, &sizes);
+        let received: Vec<usize> = answers.into_iter().map(|a| a.unwrap().len()).collect();
+        assert_eq!((received, connections), (sizes.to_vec(), 1));
+    }
+
+    #[test]
+    fn only_trusts_the_right_server() {
+        let distrust = |certificate, is_known| {
+            let (mut answers, _) = over_tls(certificate, is_known, &[1]);
+            tls::Distrust::of(&answers.remove(0).unwrap_err())
+        };
+        let (date, certificate) = (tls::Distrust::Date, tls::Distrust::Certificate);
+        assert_eq!(distrust(("localhost", 2002), true), Some(date));
+        assert_eq!(distrust(("other.example", 2999), true), Some(certificate));
+        assert_eq!(distrust(("localhost", 2999), false), Some(certificate));
+    }
+
+    #[test]
+    fn does_not_mix_connections() {
+        let http = Http::new(TcpStream::connect::<SocketAddr>);
+        let open = |url| {
+            let Address {
+                is_secure, host, ..
+            } = split(url).unwrap();
+            let (host, stream) = (host.to_owned(), Box::new(io::Cursor::new(Vec::new())) as _);
+            http.open.set(Some(Open {
+                is_secure,
+                host,
+                stream,
+            }));
+            http.open.take().unwrap()
+        };
+        let leads = |from, to| open(from).leads_to(&split(to).unwrap());
+        assert!(leads("https://a/1", "https://a/2"));
+        assert!(!leads("https://a", "http://a") && !leads("http://a", "https://a"));
+        assert!(!leads("https://a", "https://b") && !leads("https://a", "https://a:1"));
+    }
+
+    #[test]
+    fn a_server_without_encryption_is_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        });
+        let request = Request {
+            method: "GET",
+            url: format!("https://localhost:{port}/"),
+            headers: [("a", "1".into()), ("b", "2".into()), ("c", "3".into())],
+            body: &[],
+        };
+        let http = Http::new(TcpStream::connect::<SocketAddr>);
+        let error = http.send(&request).map(|r| r.status).unwrap_err();
+        assert_eq!(tls::Distrust::of(&error), None);
+        server.join().unwrap();
     }
 }

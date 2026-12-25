@@ -29,6 +29,7 @@ use ctru::services::gfx::Gfx;
 use ctru::services::hid::Hid;
 use ctru::services::soc::Soc;
 
+use conchiglia_3ds::address;
 use conchiglia_3ds::bootstrap::{self, Package, Title};
 use conchiglia_3ds::browser::{Browser, on_card};
 use conchiglia_3ds::cheats::{self, Cheats, Entry, Source, WriteError};
@@ -42,6 +43,7 @@ use conchiglia_3ds::keyboard::{self, KEY, KEYS as KEYBOARD_KEYS, Key, Keyboard, 
 use conchiglia_3ds::library::Library;
 use conchiglia_3ds::qr;
 use conchiglia_3ds::text::{self, LANGUAGES, Text, fill, fold, wrap};
+use conchiglia_3ds::tls::Distrust;
 use conchiglia_3ds::tweaks::{
     self, AllTweaks, AsyncRead, DsiMode, GameLanguage, KEYS, Region, Row, Tweaks,
 };
@@ -330,18 +332,24 @@ enum CloudRow {
     Scan,
     Now,
     Server,
+    /// HTTP or HTTPS.
+    Method,
     User,
     Token,
 }
 
-const CLOUD_ROWS: [CloudRow; 6] = [
+const CLOUD_ROWS: [CloudRow; 7] = [
     CloudRow::Enabled,
     CloudRow::Scan,
     CloudRow::Now,
     CloudRow::Server,
+    CloudRow::Method,
     CloudRow::User,
     CloudRow::Token,
 ];
+
+/// See [`address`].
+const METHODS: [&str; 2] = ["HTTP", "HTTPS"];
 
 /// A position in a grid, and how it moves.
 #[derive(Default)]
@@ -1033,11 +1041,19 @@ impl<'a> App<'a> {
                 }
                 return;
             }
-            CloudRow::Server => &account.server,
-            CloudRow::User => &account.user,
-            CloudRow::Token => &account.token,
+            CloudRow::Method => {
+                let config = &mut self.config;
+                address::switch(&mut config.cloud.server, &mut config.other_server);
+                self.play(Sound::Click);
+                self.save_config();
+                self.cloud_down = false;
+                return;
+            }
+            CloudRow::Server => address::shown(&account.server),
+            CloudRow::User => account.user.clone(),
+            CloudRow::Token => account.token.clone(),
         };
-        let typing = Typing::new(self.canvas, Typed::Cloud(row), now);
+        let typing = Typing::new(self.canvas, Typed::Cloud(row), &now);
         self.play(Sound::Open);
         self.show(View::Typing(typing));
     }
@@ -1097,7 +1113,9 @@ impl<'a> App<'a> {
         }
         let account = &mut self.config.cloud;
         match CLOUD_ROWS[row] {
-            CloudRow::Server => account.server = typed,
+            CloudRow::Server => {
+                account.server = address::typed(&typed, address::is_secure(&account.server));
+            }
             CloudRow::User => account.user = typed,
             _ => account.token = typed,
         }
@@ -1262,7 +1280,11 @@ impl<'a> App<'a> {
             fill(text.cloud_unreachable, format!("{address}: {problem}"))
         };
         match error {
-            Error::Unreachable(error) => unreachable(error),
+            Error::Unreachable(error) => match Distrust::of(error) {
+                Some(Distrust::Certificate) => text.cloud_certificate.to_owned(),
+                Some(Distrust::Date) => text.cloud_date.to_owned(),
+                None => unreachable(error),
+            },
             Error::Failed(status) => unreachable(status),
             Error::Full => text.cloud_full.to_owned(),
             Error::Denied => text.cloud_denied.to_owned(),
@@ -2056,6 +2078,9 @@ impl<'a> App<'a> {
                     self.draw_slot(game, list.slots.get(self.list.selected), x, y);
                 }
             }
+            View::Cloud if matches!(CLOUD_ROWS[self.list.selected], CloudRow::Method) => {
+                self.draw_methods(x + 22.0, y + 16.0);
+            }
             // The settings do not hide the game: it is still there behind them.
             _ => match self.library.games.get(self.games.selected) {
                 Some(game) => self.draw_game(game, x, y),
@@ -2103,6 +2128,26 @@ impl<'a> App<'a> {
         if deletes {
             let left = 382.0 - self.hint_width("SELECT", text.delete);
             self.draw_hint("SELECT", text.delete, left, FOOTER_MIDDLE);
+        }
+    }
+
+    /// What HTTP and HTTPS are good for, with the chosen one in evidence.
+    fn draw_methods(&self, x: f32, y: f32) {
+        let text = self.text();
+        let secure = address::is_secure(&self.config.cloud.server);
+        let width = PANEL.0 - 44.0;
+        let title = text.cloud_method;
+        let mut y = self.paragraph(Font::Title, x, y, width, 1, TEXT, title) + 6.0;
+        let (left, width) = (x + 16.0, width - 16.0);
+        for (i, help) in [text.cloud_http, text.cloud_https].into_iter().enumerate() {
+            let (name, about) = if secure == (i == 1) {
+                (PEACH, TEXT)
+            } else {
+                (MUTED, MUTED)
+            };
+            self.draw_dot(x, y + Font::Body.middle(), [name; 2]);
+            y = self.paragraph(Font::Body, left, y, width, 1, name, METHODS[i]);
+            y = self.paragraph(Font::Small, left, y, width, 2, about, help) + 8.0;
         }
     }
 
@@ -2534,7 +2579,11 @@ impl<'a> App<'a> {
                 let on = if account.enabled { text.on } else { text.off };
                 (text.cloud, on.to_owned())
             }
-            CloudRow::Server => (text.cloud_server, account.server.clone()),
+            CloudRow::Server => (text.cloud_server, address::shown(&account.server)),
+            CloudRow::Method => {
+                let secure = address::is_secure(&account.server);
+                (text.cloud_method, METHODS[usize::from(secure)].to_owned())
+            }
             CloudRow::User => (text.cloud_user, account.user.clone()),
             CloudRow::Token => {
                 // Others may be looking at the screen.
