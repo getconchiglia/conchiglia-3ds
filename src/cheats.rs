@@ -35,14 +35,101 @@ const INDEX: u64 = 0x100;
 /// Code of the game, checksum of its header, position of its section.
 const INDEX_ENTRY: usize = 16;
 /// Far beyond any real database: they stop a damaged one from filling the memory
-/// or reading the whole card.
+/// or reading the whole card. The most for a game is 248 KB in the largest known.
 const MAX_GAMES: u64 = 0x10000;
-const MAX_SECTION: u64 = 4 * 1024 * 1024;
+const MAX_SECTION: u64 = 1024 * 1024;
 
-/// The database, if the user has added one.
-pub fn database(root: &Path) -> Option<PathBuf> {
-    let file = root.join(DIR).join("usrcheat.dat");
-    file.is_file().then_some(file)
+/// Where a database is looked for, unless the user has chosen one: our own folder,
+/// and where Universal-Updater used to put it.
+const PLACES: [&str; 2] = [
+    "3ds/conchiglia/usrcheat.dat",
+    "_nds/TWiLightMenu/extras/usrcheat.dat",
+];
+
+/// The database on the card, if there is one. `chosen` is relative to `root`.
+pub fn database(root: &Path, chosen: Option<&Path>) -> Option<PathBuf> {
+    let places = chosen.into_iter().chain(PLACES.map(Path::new));
+    places.map(|p| root.join(p)).find(|file| file.is_file())
+}
+
+pub fn is_database(file: &Path) -> bool {
+    let mut magic = [0; MAGIC.len()];
+    let read = File::open(file).and_then(|mut f| f.read_exact(&mut magic));
+    read.is_ok() && magic == MAGIC
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A database on the card.
+    Card,
+    /// Conchiglia Cloud, which only sends the section of the game.
+    Cloud,
+}
+
+/// The cheats on the card for the game in the file `rom`: those of the database, or else
+/// those that the server has sent. `chosen` is as in [`database`].
+pub fn find(
+    root: &Path,
+    chosen: Option<&Path>,
+    rom: &Path,
+) -> io::Result<Option<(Cheats, Source)>> {
+    if let Some(database) = database(root, chosen)
+        && let Some(cheats) = Cheats::load(&database, rom)?
+        && !cheats.entries.is_empty()
+    {
+        return Ok(Some((cheats, Source::Card)));
+    }
+    let section = match fs::read(sent(root, &name(rom)?)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        section => section?,
+    };
+    Ok(Some((read(&section)?, Source::Cloud)))
+}
+
+/// Keeps what the server has sent for a game, by its [`name`]. `None` if there is nothing
+/// in it.
+pub fn keep(root: &Path, name: &str, section: &[u8]) -> io::Result<Option<Cheats>> {
+    let cheats = read(section)?;
+    if cheats.entries.is_empty() {
+        return Ok(None);
+    }
+    let file = sent(root, name);
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    write_atomic(&file, section)?;
+    Ok(Some(cheats))
+}
+
+fn sent(root: &Path, name: &str) -> PathBuf {
+    let folder = root.join(DIR).join("cheats");
+    folder.join(format!("{name}.bin"))
+}
+
+/// What the server calls the game in the file `rom`: `ABCE-1A2B3C4D`.
+pub fn name(rom: &Path) -> io::Result<String> {
+    let (code, checksum) = key(rom)?;
+    // Real games have nothing else in it, and it becomes the name of a file.
+    let code = code.map(|c| {
+        if c.is_ascii_alphanumeric() {
+            c.into()
+        } else {
+            '_'
+        }
+    });
+    Ok(format!("{}-{checksum:08X}", String::from_iter(code)))
+}
+
+/// Code of the game and checksum of its header.
+fn key(rom: &Path) -> io::Result<([u8; 4], u32)> {
+    let mut header = [0; 0x200];
+    File::open(rom)?.read_exact(&mut header)?;
+    let code = [header[0x0C], header[0x0D], header[0x0E], header[0x0F]];
+    Ok((code, checksum(&header)))
+}
+
+fn read(section: &[u8]) -> io::Result<Cheats> {
+    parse(section).ok_or_else(|| damaged("damaged cheats"))
 }
 
 /// The cheats of one game, in the order of the database.
@@ -85,19 +172,13 @@ impl Cheats {
     /// it is not there: another version of the same game does not count, since
     /// its codes would write in the wrong places.
     pub fn load(database: &Path, rom: &Path) -> io::Result<Option<Self>> {
-        let mut header = [0; 0x200];
-        File::open(rom)?.read_exact(&mut header)?;
+        let (code, checksum) = key(rom)?;
         let mut key = [0; 8];
-        key[..4].copy_from_slice(&header[0x0C..0x10]);
-        key[4..].copy_from_slice(&checksum(&header).to_le_bytes());
+        key[..4].copy_from_slice(&code);
+        key[4..].copy_from_slice(&checksum.to_le_bytes());
 
         let mut file = File::open(database)?;
-        match section(&mut file, key)? {
-            Some(bytes) => parse(&bytes)
-                .map(Some)
-                .ok_or_else(|| damaged("damaged cheats")),
-            None => Ok(None),
-        }
+        section(&mut file, key)?.map(|s| read(&s)).transpose()
     }
 
     /// The cheats that the database has on, to start from the choices made
@@ -541,11 +622,50 @@ mod tests {
     fn finds_the_database() {
         let card = tempfile::tempdir().unwrap();
         let root = card.path();
-        assert_eq!(database(root), None);
-        let file = root.join("3ds/conchiglia/usrcheat.dat");
+        let chosen = Path::new("mine/cheats.dat");
+        assert_eq!(database(root, Some(chosen)), None);
+        // From the last place to the first.
+        for place in PLACES.map(Path::new).into_iter().rev() {
+            let file = root.join(place);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "").unwrap();
+            assert_eq!(database(root, None), Some(file.clone()));
+            assert_eq!(database(root, Some(chosen)), Some(file), "it is gone");
+        }
+        let file = root.join(chosen);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, "").unwrap();
-        assert_eq!(database(root), Some(file));
+        fs::write(&file, "nonsense").unwrap();
+        assert_eq!(database(root, Some(chosen)), Some(file.clone()));
+        assert!(!is_database(&file) && !is_database(root));
+        fs::write(&file, data_base(&[])).unwrap();
+        assert!(is_database(&file));
+    }
+
+    #[test]
+    fn keeps_what_the_server_sends() {
+        let (card, rom, key) = card();
+        let root = card.path();
+        let name = name(&rom).unwrap();
+        // As in the index, but as a number.
+        let [a, b, c, d] = [key[4], key[5], key[6], key[7]];
+        assert_eq!(name, format!("ABCD-{d:02X}{c:02X}{b:02X}{a:02X}"));
+        let find = || find(root, None, &rom).unwrap();
+        assert_eq!(find(), None);
+        assert!(keep(root, &name, b"nonsense").is_err());
+        assert_eq!(keep(root, &name, &game(0, &[])).unwrap(), None);
+        assert_eq!(find(), None);
+        let cheats = keep(root, &name, &sample()).unwrap().unwrap();
+        assert_eq!(find(), Some((cheats.clone(), Source::Cloud)));
+
+        // A database on the card comes first, if it has the game.
+        let file = root.join(PLACES[0]);
+        let mut other = key;
+        other[7] ^= 1;
+        let mine = game(1, &[item(false, b"Mine", &[1, 2])]);
+        fs::write(&file, data_base(&[(other, &mine)])).unwrap();
+        assert_eq!(find(), Some((cheats, Source::Cloud)));
+        fs::write(&file, data_base(&[(key, &mine)])).unwrap();
+        assert_eq!(find(), Some((parse(&mine).unwrap(), Source::Card)));
     }
 
     #[test]

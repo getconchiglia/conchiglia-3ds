@@ -36,6 +36,9 @@ pub struct Config {
     pub sounds: bool,
     /// Shows the programs that are not commercial games too.
     pub homebrew: bool,
+    /// The database of cheats, relative to the root of the card. `None` looks for it in
+    /// the usual places.
+    pub cheats: Option<PathBuf>,
     /// Where the saves are shared with other devices.
     pub cloud: Account,
 }
@@ -48,6 +51,7 @@ impl Default for Config {
             sort: SortMode::default(),
             sounds: true,
             homebrew: false,
+            cheats: None,
             cloud: Account::default(),
         }
     }
@@ -138,6 +142,7 @@ mod tests {
             sort: SortMode::Recent,
             sounds: false,
             homebrew: true,
+            cheats: Some("cheats/usrcheat.dat".into()),
             cloud: Account {
                 enabled: true,
                 server: "192.168.1.5".into(),

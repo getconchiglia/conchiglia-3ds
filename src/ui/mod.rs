@@ -31,7 +31,7 @@ use ctru::services::soc::Soc;
 
 use conchiglia_3ds::bootstrap::{self, Package, Title};
 use conchiglia_3ds::browser::{Browser, on_card};
-use conchiglia_3ds::cheats::{self, Cheats, Entry, WriteError};
+use conchiglia_3ds::cheats::{self, Cheats, Entry, Source, WriteError};
 use conchiglia_3ds::cloud::{self, Shared};
 use conchiglia_3ds::compat::{Compat, Table};
 use conchiglia_3ds::config::{self, Config, copies_folder, index_file, stats_file};
@@ -47,7 +47,7 @@ use conchiglia_3ds::tweaks::{
 };
 use conchiglia_3ds::widescreen::{self, Outcome};
 use conchiglia_core::cloud::sync::{self, Difference, Item, Local, Report, State};
-use conchiglia_core::cloud::{Account, Client, Error, key as shared_key};
+use conchiglia_core::cloud::{Account, Cheats as Answer, Client, Error, key as shared_key};
 use conchiglia_core::index::Index;
 use conchiglia_core::library::{Game, SortMode, unix_seconds};
 use conchiglia_core::nds::Language;
@@ -149,7 +149,7 @@ enum Flow {
 }
 
 enum View {
-    /// Also shown before anything else, when no folder has been chosen.
+    /// Choosing the one of the games, also before anything else, or a database of cheats.
     Folders(Browser),
     Games,
     Settings,
@@ -264,6 +264,7 @@ type Online = Client<Http<fn(SocketAddr) -> io::Result<TcpStream>>>;
 /// The cheats of the selected game.
 struct CheatList {
     cheats: Cheats,
+    source: Source,
     /// The open folder, by its place in the list.
     folder: Option<usize>,
     /// Opened from the games and not from the settings of this one.
@@ -271,6 +272,11 @@ struct CheatList {
 }
 
 impl CheatList {
+    /// Whether to offer newer ones. The folders are left alone, since they may change.
+    fn can_update(&self) -> bool {
+        self.source == Source::Cloud && self.folder.is_none()
+    }
+
     fn len(&self) -> usize {
         match self.folder.map(|at| &self.cheats.entries[at]) {
             Some(Entry::Folder(folder)) => folder.cheats.len(),
@@ -295,22 +301,24 @@ enum CheatRow<'a> {
     Cheat(&'a cheats::Cheat),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Setting {
     Folder,
     Language,
     Sounds,
     Homebrew,
+    Cheats,
     Cloud,
     Reload,
 }
 
 /// The rows of [`View::Settings`].
-const SETTINGS: [Setting; 6] = [
+const SETTINGS: [Setting; 7] = [
     Setting::Folder,
     Setting::Language,
     Setting::Sounds,
     Setting::Homebrew,
+    Setting::Cheats,
     Setting::Cloud,
     Setting::Reload,
 ];
@@ -599,6 +607,43 @@ impl<'a> App<'a> {
         }
     }
 
+    /// The database of cheats, from where it is now.
+    fn choose_cheats(&mut self) {
+        let chosen = self.config.cheats.as_deref();
+        let database = cheats::database(&self.root, chosen);
+        let start = database
+            .as_ref()
+            .and_then(|d| d.strip_prefix(&self.root).ok());
+        match Browser::open_files(&self.root, start, "dat") {
+            Ok(browser) => {
+                let selected = browser.selected;
+                self.show(View::Folders(browser));
+                self.select_at_once(selected);
+            }
+            Err(error) => self.complain(fill(self.text().folder_failed, error)),
+        }
+    }
+
+    /// `None` to look for it in the usual places.
+    fn use_cheats(&mut self, file: Option<PathBuf>) {
+        if file
+            .as_ref()
+            .is_some_and(|f| !cheats::is_database(&self.root.join(f)))
+        {
+            return self.complain(self.text().cheats_wrong.to_owned());
+        }
+        self.config.cheats = file;
+        self.play(Sound::Click);
+        self.show_settings(Setting::Cheats);
+        self.save_config();
+    }
+
+    fn show_settings(&mut self, at: Setting) {
+        self.show(View::Settings);
+        let at = SETTINGS.iter().position(|s| *s == at);
+        self.select_at_once(at.unwrap_or(0));
+    }
+
     fn save_config(&mut self) {
         if let Err(error) = self.config.save(&self.root) {
             self.complain(fill(self.text().not_saved, error));
@@ -617,7 +662,7 @@ impl<'a> App<'a> {
             View::Slots(list) => (&LIST, list.len()),
             View::Cloud => (&LIST, CLOUD_ROWS.len()),
             View::Scan(_) | View::Typing(_) => (&LIST, 0),
-            View::Folders(browser) => (&LIST, browser.folders.len()),
+            View::Folders(browser) => (&LIST, browser.len()),
         }
     }
 
@@ -799,6 +844,7 @@ impl<'a> App<'a> {
                 self.show_tweaks(Some(Row::Keys));
             }
             (View::Cheats(_), Action::Confirm) => self.change_cheat(),
+            (View::Cheats(list), Action::Y) if list.can_update() => self.update_cheats(),
             (View::Cheats(list), Action::Back) => {
                 let direct = list.direct;
                 self.play(Sound::Close);
@@ -852,6 +898,15 @@ impl<'a> App<'a> {
         let View::Folders(browser) = &mut self.view else {
             return;
         };
+        let is_for_files = browser.is_for_files();
+        if is_for_files && action == Action::X {
+            return self.use_cheats(None);
+        }
+        if action == Action::Confirm
+            && let Some(file) = browser.file(selected)
+        {
+            return self.use_cheats(Some(file));
+        }
         if action == Action::X {
             self.config.folder = Some(browser.current().to_owned());
             self.play(Sound::Click);
@@ -877,6 +932,10 @@ impl<'a> App<'a> {
                 self.play(sound);
             }
             // Nothing above the card: back to the settings, if we came from there.
+            Ok(false) if is_for_files => {
+                self.play(sound);
+                self.show_settings(Setting::Cheats);
+            }
             Ok(false) if self.config.folder.is_some() => {
                 self.play(sound);
                 self.show(View::Settings);
@@ -916,6 +975,10 @@ impl<'a> App<'a> {
                 self.play(Sound::Click);
                 self.save_config();
                 self.open_library();
+            }
+            Setting::Cheats => {
+                self.play(Sound::Open);
+                self.choose_cheats();
             }
             Setting::Cloud => {
                 self.play(Sound::Open);
@@ -1427,20 +1490,67 @@ impl<'a> App<'a> {
         if !game.info.is_game() {
             return self.complain(text.tweaks_homebrew.to_owned());
         }
-        let Some(database) = cheats::database(&self.root) else {
-            return self.complain(text.cheats_missing.to_owned());
+        let chosen = self.config.cheats.as_deref();
+        let found = cheats::find(&self.root, chosen, &game.path);
+        let found = match found.map_err(|e| fill(text.cheats_failed, e)) {
+            Ok(None) => self.ask_cheats().map(|cheats| (cheats, Source::Cloud)),
+            Ok(Some(found)) => Ok(found),
+            Err(problem) => Err(problem),
         };
-        match Cheats::load(&database, &game.path) {
-            Ok(Some(cheats)) if !cheats.entries.is_empty() => {
+        match found {
+            Ok((cheats, source)) => {
                 self.play(Sound::Open);
                 self.show(View::Cheats(CheatList {
                     cheats,
+                    source,
                     folder: None,
                     direct,
                 }));
             }
-            Ok(_) => self.complain(text.cheats_none.to_owned()),
-            Err(error) => self.complain(fill(text.cheats_failed, error)),
+            Err(problem) => self.complain(problem),
+        }
+    }
+
+    /// Gets the cheats of the selected game from the server, and keeps them.
+    fn ask_cheats(&mut self) -> Result<Cheats, String> {
+        let text = self.text();
+        let failed = |error: &dyn Display| fill(text.cheats_failed, error);
+        if !self.config.cloud.is_complete() {
+            let chosen = self.config.cheats.as_deref();
+            let is_there = cheats::database(&self.root, chosen).is_some();
+            let problem = if is_there {
+                text.cheats_none
+            } else {
+                text.cheats_missing
+            };
+            return Err(problem.to_owned());
+        }
+        let game = self.selected_game().ok_or_else(String::new)?;
+        let name = cheats::name(&game.path).map_err(|e| failed(&e))?;
+        self.show_work(text.cheats_asking, 0.0);
+        let answer = self.online(|_, client, _| client.cheats(&name));
+        self.working = None;
+        let section = match answer.map_err(|problem| failed(&problem))? {
+            Answer::Found(section) => section,
+            Answer::None => return Err(text.cheats_none.to_owned()),
+            Answer::NoDatabase => return Err(text.cheats_server.to_owned()),
+        };
+        let kept = cheats::keep(&self.root, &name, &section).map_err(|e| failed(&e))?;
+        kept.ok_or_else(|| text.cheats_none.to_owned())
+    }
+
+    /// The server may have a newer database by now.
+    fn update_cheats(&mut self) {
+        match self.ask_cheats() {
+            Ok(cheats) => {
+                if let View::Cheats(list) = &mut self.view {
+                    list.cheats = cheats;
+                }
+                self.list = Place::default();
+                self.play(Sound::Ready);
+                self.message = Some(self.text().cheats_updated.to_owned());
+            }
+            Err(problem) => self.complain(problem),
         }
     }
 
@@ -1728,13 +1838,14 @@ impl<'a> App<'a> {
         if tweaks.cheats.is_empty() {
             return Ok(());
         }
-        // The database may have been removed since they were chosen.
-        let Some(database) = cheats::database(&self.root) else {
-            return Err(text.cheats_missing.to_owned());
+        let chosen = self.config.cheats.as_deref();
+        let found = cheats::find(&self.root, chosen, &game.path);
+        let codes = match found.map_err(|e| fill(text.cheats_failed, e))? {
+            Some((cheats, _)) => cheats.codes(&tweaks.cheats),
+            // Another database than the one they were chosen from.
+            None if cheats::database(&self.root, chosen).is_some() => Vec::new(),
+            None => return Err(text.cheats_missing.to_owned()),
         };
-        let found = Cheats::load(&database, &game.path);
-        let found = found.map_err(|e| fill(text.cheats_failed, e))?;
-        let codes = found.map_or_else(Vec::new, |c| c.codes(&tweaks.cheats));
         let dsiware = bootstrap::is_dsiware(&game.path).map_err(|e| failed(&e))?;
         match cheats::write(&self.root, &codes, cheats::room(&self.root, dsiware)) {
             Ok(()) => Ok(()),
@@ -1907,6 +2018,7 @@ impl<'a> App<'a> {
                 ..
             }) => text.slots,
             View::Cloud | View::Scan(_) | View::Typing(_) => text.cloud,
+            View::Folders(browser) if browser.is_for_files() => text.cheats_choose,
             View::Folders(_) => text.choose_folder,
         };
         self.draw_header(title);
@@ -1918,10 +2030,15 @@ impl<'a> App<'a> {
                 let width = PANEL.0 - 44.0;
                 let folder = shown(browser.current());
                 y = self.paragraph(Font::Title, x + 22.0, y, width, 2, TEXT, &folder) + 6.0;
-                let roms = fill(text.roms_here, browser.roms);
-                let color = if browser.roms > 0 { GOOD } else { MUTED };
-                y = self.paragraph(Font::Body, x + 22.0, y, width, 1, color, &roms) + 10.0;
-                self.paragraph(Font::Body, x + 22.0, y, width, 3, MUTED, text.folder_help);
+                let (count, here, help) = if browser.is_for_files() {
+                    (browser.files.len(), text.cheats_here, text.cheats_help)
+                } else {
+                    (browser.roms, text.roms_here, text.folder_help)
+                };
+                let color = if count > 0 { GOOD } else { MUTED };
+                let here = fill(here, count);
+                y = self.paragraph(Font::Body, x + 22.0, y, width, 1, color, &here) + 10.0;
+                self.paragraph(Font::Body, x + 22.0, y, width, 4, MUTED, help);
             }
             View::Typing(typing) => {
                 let (x, y) = (x + 22.0, y + 22.0);
@@ -2395,6 +2512,10 @@ impl<'a> App<'a> {
                 Setting::Language => (text.language, language.to_owned()),
                 Setting::Sounds => (text.sounds, sounds.to_owned()),
                 Setting::Homebrew => (text.homebrew, homebrew.to_owned()),
+                Setting::Cheats => {
+                    let chosen = self.config.cheats.as_deref();
+                    (text.cheats, chosen.map_or(text.auto.to_owned(), shown))
+                }
                 Setting::Cloud => {
                     let on = self.config.cloud.is_ready();
                     (text.cloud, if on { text.on } else { text.off }.to_owned())
@@ -2712,26 +2833,39 @@ impl<'a> App<'a> {
     }
 
     fn draw_folders(&self, browser: &Browser) {
-        if browser.folders.is_empty() {
+        if browser.is_empty() {
             let text = self.text().no_folders;
             self.canvas
                 .text(Font::Body, 160.0, 90.0, MUTED, Align::Center, text);
             return;
         }
-        for index in LIST.visible(browser.folders.len(), self.list.scroll, HINTS_TOP) {
+        for index in LIST.visible(browser.len(), self.list.scroll, HINTS_TOP) {
             let (x, y) = self.draw_row(index);
             let middle = y + ROW_MIDDLE;
-            // A folder with its tab.
             let (left, top) = (x + ROW_MARGIN, (middle - 7.0).round());
             let [light, deep] = [PEACH.fade(0.9), ROSE.fade(0.9)];
-            self.canvas.rect(left, top, 8.0, 4.0, [light; 4]);
-            self.canvas
-                .rect(left, top + 3.0, 18.0, 11.0, [light, light, deep, deep]);
-            let name = &self.lines(Font::Body, &browser.folders[index], ROW.0 - 56.0, 1)[0];
+            let name = if let Some(name) = browser.folders.get(index) {
+                // A folder with its tab.
+                self.canvas.rect(left, top, 8.0, 4.0, [light; 4]);
+                self.canvas
+                    .rect(left, top + 3.0, 18.0, 11.0, [light, light, deep, deep]);
+                name
+            } else {
+                // A sheet with some lines.
+                self.canvas
+                    .rect(left + 3.0, top, 12.0, 14.0, [TEXT.fade(0.9); 4]);
+                for line in [3.0, 6.0, 9.0] {
+                    self.canvas
+                        .rect(left + 5.0, top + line, 8.0, 1.0, [deep; 4]);
+                }
+                &browser.files[index - browser.folders.len()]
+            };
+            let name = &self.lines(Font::Body, name, ROW.0 - 56.0, 1)[0];
             self.canvas
                 .label(Font::Body, x + 42.0, middle, TEXT, Align::Left, name);
         }
         self.draw_row_ring();
+        self.draw_scroll_bar(&LIST, browser.len(), self.list.scroll);
     }
 
     fn draw_row(&self, index: usize) -> (f32, f32) {
@@ -2792,6 +2926,11 @@ impl<'a> App<'a> {
                 hint("Y", sort, Action::Y),
                 hint("X", text.settings, Action::X),
             ],
+            View::Cheats(list) if list.can_update() => vec![
+                hint("A", text.change, Action::Confirm),
+                hint("Y", text.update, Action::Y),
+                hint("B", text.back, Action::Back),
+            ],
             View::Settings | View::Tweaks(_) | View::Keys | View::Cheats(_) | View::Cloud => vec![
                 hint("A", text.change, Action::Confirm),
                 hint("B", text.back, Action::Back),
@@ -2820,6 +2959,15 @@ impl<'a> App<'a> {
                         ]
                     }
                 }
+            }
+            View::Folders(browser) if browser.is_for_files() => {
+                let is_file = browser.file(self.list.selected).is_some();
+                let open = if is_file { text.use_slot } else { text.open };
+                vec![
+                    hint("A", open, Action::Confirm),
+                    hint("B", text.back, Action::Back),
+                    hint("X", text.auto, Action::X),
+                ]
             }
             View::Folders(_) => vec![
                 hint("A", text.open, Action::Confirm),

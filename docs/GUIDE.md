@@ -72,9 +72,17 @@ game, such as `ABCE.png`. Without a cover, the launcher shows the icon of the ga
 
 ## Cheats
 
-The launcher reads a cheat database in the `usrcheat.dat` format. Copy it to
-`3ds/conchiglia/usrcheat.dat`, then choose the cheats in the settings of a game, or hold L
-and press B on it. Only cheats for that exact version of the game are shown.
+Choose the cheats in the settings of a game, or hold L and press B on it. Only cheats for
+that exact version of the game are shown. They come from the first of these that has some:
+
+1. **A database on the SD card**, a file in the `usrcheat.dat` format. The launcher finds it in
+   `3ds/conchiglia`, and where Universal-Updater used to put it. For any other place, choose
+   the file under **Cheats** in the settings. X goes back to the automatic search.
+2. **Conchiglia Cloud**, if [save sync](#save-sync) is set up. The console only downloads the
+   cheats of that game, usually a few KB, and keeps them, so they also work offline later.
+   Press Y in the list to ask the server for newer ones.
+
+The database of the server can be replaced on its web page, under **Account**.
 
 ## Wide screen
 
