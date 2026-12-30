@@ -1,0 +1,46 @@
+# What the console must know about the GBA games that it runs by itself, for makerom. The
+# launcher then changes what depends on the game: see src/gba_title.rs.
+BasicInfo:
+  Title: GBA
+  ProductCode: CTR-N-0000
+  Logo: Homebrew
+TitleInfo:
+  Category: Application
+  UniqueId: 0xFA7C3
+RomFs:
+  RootPath: build/gba-title/romfs
+Option:
+  UseOnSD: true
+  FreeProductCode: true
+  MediaFootPadding: false
+  EnableCrypt: false
+  EnableCompress: false
+AccessControlInfo:
+  # The part of the system that runs them.
+  CoreVersion: 0x202
+  DescVersion: 2
+  ReleaseKernelMajor: "02"
+  ReleaseKernelMinor: "32"
+  MemoryType: Application
+  SystemMode: 64MB
+  IdealProcessor: 0
+  AffinityMask: 1
+  Priority: 16
+  MaxCpu: 0x9E
+  HandleTableSize: 0x200
+  SystemCallAccess:
+    ExitProcess: 3
+    SleepThread: 10
+    CloseHandle: 35
+    ConnectToPort: 45
+    SendSyncRequest: 50
+    Break: 60
+  ServiceAccessControl:
+    - APT:U
+    - fs:USER
+    - gsp::Gpu
+    - hid:USER
+SystemControlInfo:
+  SaveDataSize: 192KB
+  RemasterVersion: 0
+  StackSize: 0x8000
